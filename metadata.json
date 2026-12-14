@@ -1,0 +1,6 @@
+{
+  "name": "BooyahDrop — Recargas Free Fire Colombia",
+  "description": "Plataforma colombiana de recargas de diamantes Free Fire por ID con QR Bre-B, entrega automática vía Recargazo, fichas, minijuegos y sorteos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

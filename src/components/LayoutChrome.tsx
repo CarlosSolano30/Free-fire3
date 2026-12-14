@@ -1,0 +1,227 @@
+import React from 'react';
+import { Award, Coins, Gamepad2, HelpCircle, ShoppingBag, Volume2, VolumeX, Sun, Moon } from 'lucide-react';
+import { playTone } from '../utils/sound';
+
+export type AppRoute =
+  | 'home'
+  | 'package'
+  | 'checkout'
+  | 'transfer'
+  | 'dynamics'
+  | 'redeem'
+  | 'orders'
+  | 'result'
+  | 'support'
+  | 'admin';
+
+interface LayoutChromeProps {
+  currentRoute: AppRoute;
+  onNavigate: (route: AppRoute) => void;
+  isDark: boolean;
+  onToggleTheme: () => void;
+  isMuted: boolean;
+  onToggleMute: () => void;
+  children: React.ReactNode;
+}
+
+export class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error.message || 'Ocurrió un error inesperado.' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="mx-auto max-w-xl px-6 py-16 text-center">
+          <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">
+            Algo salió mal en esta vista
+          </h2>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">{this.state.message}</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-6 min-h-[44px] rounded-xl bg-orange-500 px-6 py-2.5 text-sm font-semibold text-white hover:bg-orange-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500"
+          >
+            Recargar página
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function LayoutChrome({
+  currentRoute,
+  onNavigate,
+  isDark,
+  onToggleTheme,
+  isMuted,
+  onToggleMute,
+  children,
+}: LayoutChromeProps) {
+  const navLinks: Array<{ route: AppRoute; label: string }> = [
+    { route: 'home', label: 'Catálogo' },
+    { route: 'dynamics', label: 'Dinámicas' },
+    { route: 'redeem', label: 'Canje' },
+    { route: 'orders', label: 'Órdenes' },
+    { route: 'support', label: 'Soporte' },
+  ];
+
+  const handleNav = (route: AppRoute) => {
+    playTone('click');
+    onNavigate(route);
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900 dark:bg-[#090B10] dark:text-slate-100 transition-colors duration-200 pb-20 md:pb-0">
+      {/* Top Bar Contract: 3 zonas exactas separadas por gap-8 */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 dark:border-white/[0.08] bg-white/90 dark:bg-[#090B10]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-8 px-4 sm:px-6">
+          {/* Zona 1: Brand wordmark único */}
+          <button
+            type="button"
+            onClick={() => handleNav('home')}
+            className="font-display text-xl font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500"
+          >
+            Booyah<span className="text-orange-500">Drop</span>
+          </button>
+
+          {/* Zona 2: 5 links limpios de una sola línea */}
+          <nav aria-label="Navegación principal" className="hidden md:flex items-center gap-7 text-sm font-medium">
+            {navLinks.map((item) => {
+              const active =
+                currentRoute === item.route ||
+                (item.route === 'home' && ['package', 'checkout', 'transfer'].includes(currentRoute)) ||
+                (item.route === 'orders' && currentRoute === 'result');
+              return (
+                <button
+                  key={item.route}
+                  type="button"
+                  onClick={() => handleNav(item.route)}
+                  className={`whitespace-nowrap shrink-0 py-1 transition-colors border-b-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 ${
+                    active
+                      ? 'border-orange-500 text-slate-950 dark:text-white font-semibold'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zona 3: 1 acción primaria */}
+          <div className="flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => handleNav('admin')}
+              className="min-h-[40px] rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500"
+            >
+              Panel Admin
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1">
+        <AppErrorBoundary>{children}</AppErrorBoundary>
+      </main>
+
+      {/* Footer sobrio con controles de accesibilidad (Tema / Sonido) y enlaces legales */}
+      <footer className="border-t border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#0D1017] mt-16">
+        <div className="mx-auto max-w-[1200px] px-4 sm:px-6 py-10">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
+            <div>
+              <p className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                BooyahDrop Colombia
+              </p>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Recargas de Free Fire Colombia y LATAM · Pagos en COP con Bre-B · Entrega directa por ID
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                aria-label={isDark ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
+                className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-white/[0.1] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors whitespace-nowrap shrink-0"
+              >
+                {isDark ? <Sun className="h-4 w-4 text-orange-400" /> : <Moon className="h-4 w-4 text-blue-600" />}
+                {isDark ? 'Modo claro' : 'Modo oscuro'}
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleMute}
+                aria-label={isMuted ? 'Activar sonidos' : 'Silenciar sonidos'}
+                className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-white/[0.1] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors whitespace-nowrap shrink-0"
+              >
+                {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4 text-blue-500" />}
+                {isMuted ? 'Sonido silenciado' : 'Sonido activo'}
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-8 pt-6 border-t border-slate-200 dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-4 text-xs text-slate-600 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-5">
+              <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
+                Términos y Reembolsos
+              </button>
+              <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
+                Reglamento del Sorteo
+              </button>
+              <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
+                Preguntas Frecuentes
+              </button>
+              <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
+                Contacto
+              </button>
+            </div>
+            <p>© {new Date().getFullYear()} BooyahDrop Colombia. Precios en pesos colombianos (COP).</p>
+          </div>
+        </div>
+      </footer>
+
+      {/* Barra de navegación inferior móvil (< 15% altura viewport, objetivos táctiles >= 44px) */}
+      <nav
+        aria-label="Navegación móvil"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-white/[0.08] bg-white/95 dark:bg-[#0D1017]/95 backdrop-blur-md"
+      >
+        <div className="grid grid-cols-5 h-16 items-center">
+          {[
+            { route: 'home' as AppRoute, label: 'Catálogo', Icon: ShoppingBag },
+            { route: 'dynamics' as AppRoute, label: 'Dinámicas', Icon: Gamepad2 },
+            { route: 'redeem' as AppRoute, label: 'Canje', Icon: Coins },
+            { route: 'orders' as AppRoute, label: 'Órdenes', Icon: Award },
+            { route: 'support' as AppRoute, label: 'Soporte', Icon: HelpCircle },
+          ].map(({ route, label, Icon }) => {
+            const active = currentRoute === route;
+            return (
+              <button
+                key={route}
+                type="button"
+                onClick={() => handleNav(route)}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                  active ? 'text-orange-500' : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <Icon className="h-5 w-5" />
+                <span className="truncate max-w-full px-1">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+    </div>
+  );
+}

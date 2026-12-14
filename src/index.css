@@ -1,0 +1,58 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bd-canvas: #F6F7F9;
+  --bd-surface: #FFFFFF;
+  --bd-surface-elevated: #F1F4F8;
+  --bd-border: rgba(15, 23, 42, 0.1);
+  --bd-text: #0F172A;
+  --bd-text-secondary: #475569;
+  --bd-accent-orange: #F97316;
+  --bd-accent-blue: #2563EB;
+  --bd-font-display: 'Bricolage Grotesque', sans-serif;
+  --bd-font-body: 'Plus Jakarta Sans', sans-serif;
+  --bd-font-mono: 'JetBrains Mono', monospace;
+}
+
+.dark {
+  --bd-canvas: #090B10;
+  --bd-surface: #11151E;
+  --bd-surface-elevated: #171C28;
+  --bd-border: rgba(255, 255, 255, 0.08);
+  --bd-text: #F8FAFC;
+  --bd-text-secondary: #94A3B8;
+  --bd-accent-orange: #F97316;
+  --bd-accent-blue: #38BDF8;
+}
+
+@layer base {
+  body {
+    font-family: var(--bd-font-body);
+    background-color: var(--bd-canvas);
+    color: var(--bd-text);
+    letter-spacing: 0.005em;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--bd-font-display);
+  }
+
+  .font-mono-num {
+    font-family: var(--bd-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
