@@ -310,16 +310,7 @@ async function bootstrap() {
       return res.status(404).json({ error: 'Paquete no disponible o inactivo.' });
     }
 
-    // Bloqueo de compra si en modo producción el saldo de Recargazo es menor al costo del paquete
-    const isTestMode = process.env.RECARGAZO_TEST_MODE !== 'false';
-    if (!isTestMode) {
-      const bal = await recargazoGetBalance();
-      if (!bal || bal.balance < product.costo_proveedor_usdt) {
-        return res.status(503).json({
-          error: 'Inventario temporalmente agotado en el proveedor. Intenta más tarde.',
-        });
-      }
-    }
+    // En pagos Bre-B la orden queda en pending_verification y el saldo de Recargazo se valida al aprobar y despachar.
 
     // Descuento disponible de ruleta (si aplica)
     let discountPct = 0;
