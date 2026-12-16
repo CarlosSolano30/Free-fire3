@@ -1,21 +1,42 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { Eye, Gem, Lock, Scale, ShieldCheck } from 'lucide-react';
+import { playTone } from '../utils/sound';
 
-export function SupportLegalView() {
-  const [tab, setTab] = useState<'faq' | 'terminos' | 'reembolsos' | 'sorteo' | 'contacto'>('faq');
+export type SupportTabId =
+  | 'sobre_nosotros'
+  | 'faq'
+  | 'terminos'
+  | 'reembolsos'
+  | 'sorteo'
+  | 'contacto';
+
+interface SupportLegalProps {
+  initialTab?: SupportTabId;
+}
+
+export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
+  const [tab, setTab] = useState<SupportTabId>(initialTab);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
 
   return (
     <div className="mx-auto max-w-[960px] px-4 sm:px-6 py-8 sm:py-12 space-y-6">
       <div>
         <h1 className="font-display text-3xl font-bold text-slate-950 dark:text-white">
-          Centro de Ayuda, Términos y Reglamento
+          {tab === 'sobre_nosotros'
+            ? 'Sobre Nosotros y Transparencia'
+            : 'Centro de Ayuda, Términos y Reglamento'}
         </h1>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Información transparente sobre entregas, reembolsos, sorteos y canales de atención en Colombia.
+          Información clara y honesta sobre quiénes somos, el origen de los diamantes, entregas, reembolsos y sorteos en Colombia.
         </p>
       </div>
 
       <div className="flex flex-wrap gap-2">
         {[
+          { id: 'sobre_nosotros' as const, label: 'Sobre nosotros' },
           { id: 'faq' as const, label: 'Preguntas Frecuentes' },
           { id: 'terminos' as const, label: 'Términos de Servicio' },
           { id: 'reembolsos' as const, label: 'Política de Reembolsos' },
@@ -25,11 +46,14 @@ export function SupportLegalView() {
           <button
             key={t.id}
             type="button"
-            onClick={() => setTab(t.id)}
+            onClick={() => {
+              playTone('click');
+              setTab(t.id);
+            }}
             className={`min-h-[42px] rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
               tab === t.id
                 ? 'bg-orange-500 text-white'
-                : 'border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#11151E] text-slate-700 dark:text-slate-300'
+                : 'border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#11151E] text-slate-700 dark:text-slate-300 hover:border-orange-500/40'
             }`}
           >
             {t.label}
@@ -37,7 +61,82 @@ export function SupportLegalView() {
         ))}
       </div>
 
-      <article className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-6 sm:p-8 space-y-5 text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+      <article className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-6 sm:p-8 space-y-6 text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+        {tab === 'sobre_nosotros' && (
+          <div className="space-y-6">
+            <div className="rounded-2xl border border-orange-500/30 bg-orange-500/10 p-5 space-y-2">
+              <div className="flex items-center gap-2 text-orange-600 dark:text-orange-400 font-bold text-xs uppercase tracking-wider">
+                <Scale className="h-4 w-4 shrink-0" />
+                <span>Transparencia total con nuestra comunidad</span>
+              </div>
+              <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-950 dark:text-white">
+                Revendedores independientes de diamantes y tarjetas digitales
+              </h2>
+              <p className="text-slate-700 dark:text-slate-200">
+                En <strong>BooyahDrop Colombia</strong> hablamos con total franqueza desde el primer día: somos{' '}
+                <strong>revendedores de diamantes y tarjetas digitales no autorizadas oficialmente</strong> por el desarrollador del videojuego (no somos tienda oficial ni representamos a la compañía creadora del juego). Sin embargo,{' '}
+                <strong>trabajamos de forma 100% legal, honesta y transparente</strong> en cada operación.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] p-5 space-y-2.5">
+                <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/15 text-sky-500">
+                  <Gem className="h-5 w-5" />
+                </div>
+                <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                  ¿De dónde salen los diamantes?
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+                  Todos los diamantes, pases y tarjetas digitales que entregamos provienen de{' '}
+                  <strong>redes mayoristas internacionales y canales comerciales legítimos de distribución digital</strong>{' '}
+                  (pines prepago lícitos y recargas directas por ID adquiridas legalmente al por mayor). Por acuerdos comerciales y confidencialidad operativa no divulgamos el nombre de nuestros aliados mayoristas, pero garantizamos que cada diamante tiene origen lícito.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] p-5 space-y-2.5">
+                <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
+                  <ShieldCheck className="h-5 w-5" />
+                </div>
+                <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                  Trabajo legal, limpio y sin riesgos
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+                  Jamás utilizamos tarjetas clonadas, reembolsos fraudulentos, bots ni métodos que pongan en riesgo tu cuenta. Al adquirir inventario por volumen de manera legítima, podemos convertir los precios a pesos colombianos (COP) sin comisiones ocultas y con respaldo ante cualquier novedad técnica.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] p-5 space-y-2.5">
+                <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-blue-500/15 text-blue-500">
+                  <Lock className="h-5 w-5" />
+                </div>
+                <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                  Tu cuenta nunca se comparte
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+                  Nunca solicitamos tu correo electrónico, teléfono ni contraseña del juego. Solo validamos tu <strong>ID numérico de Free Fire</strong> para confirmar tu nick antes de pagar y acreditar los diamantes directamente.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] p-5 space-y-2.5">
+                <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-orange-500/15 text-orange-500">
+                  <Eye className="h-5 w-5" />
+                </div>
+                <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                  Trazabilidad de pago y entrega
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+                  Cada compra genera un código único (<span className="font-mono-num font-semibold">BD-...</span>), se paga directamente por Bre-B a la llave oficial <span className="font-mono-num font-semibold">@CSO881</span>, se verifica con comprobante real y queda registrada en tu <strong>Historial ID</strong> y en el ranking en vivo.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-5 py-4 text-xs sm:text-sm text-emerald-800 dark:text-emerald-200">
+              <strong>Compromiso BooyahDrop:</strong> Si realizaste un pago válido por Bre-B y por alguna razón técnica definitiva no se logra acreditar la recarga en tu ID, te devolvemos el 100% de tu dinero en COP al mismo medio de origen.
+            </div>
+          </div>
+        )}
+
         {tab === 'faq' && (
           <div className="space-y-4">
             <h2 className="font-display text-xl font-bold text-slate-950 dark:text-white">
@@ -76,7 +175,7 @@ export function SupportLegalView() {
               Términos y Condiciones — Colombia
             </h2>
             <p>
-              BooyahDrop actúa como plataforma comercializadora en pesos colombianos (COP) de recargas digitales para Free Fire (regiones Colombia y LATAM). Al verificar tu ID de jugador y confirmar tu nick, declaras que la cuenta receptora te pertenece o está autorizada por su titular.
+              BooyahDrop actúa como plataforma revendedora independiente en pesos colombianos (COP) de recargas digitales y tarjetas para Free Fire (regiones Colombia y LATAM). Al verificar tu ID de jugador y confirmar tu nick, declaras que la cuenta receptora te pertenece o está autorizada por su titular.
             </p>
             <p>
               Por seguridad antifraude, el sistema limita los pedidos a un máximo de 3 órdenes por hora por ID de jugador y por dirección IP. Ninguna orden se marca como pagada sin validación explícita del administrador sobre un comprobante Bre-B válido.
@@ -93,7 +192,7 @@ export function SupportLegalView() {
               Una vez acreditados los diamantes en el ID de jugador confirmado por el cliente, la recarga es irreversible y no admite devolución por tratarse de un bien digital de consumo inmediato.
             </p>
             <p>
-              Si el pago fue aprobado pero el proveedor presenta falla técnica definitiva tras los reintentos automáticos y la revisión manual, el equipo procesará el reembolso total en COP al mismo medio origen en un plazo máximo de 48 horas hábiles.
+              Si el pago fue aprobado pero el despacho presenta falla técnica definitiva tras los reintentos automáticos y la revisión manual, el equipo procesará el reembolso total en COP al mismo medio origen en un plazo máximo de 48 horas hábiles.
             </p>
           </div>
         )}

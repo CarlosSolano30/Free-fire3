@@ -1,12 +1,44 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Eye, Lock, Pause, Play, RefreshCw, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Bell,
+  BellRing,
+  Check,
+  CheckCheck,
+  Eye,
+  Lock,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import type { AdminNotificationItem, NotificationConfig } from '../types';
 import { apiFetch, formatCop } from '../utils/api';
-import { playTone } from '../utils/sound';
+import { formatRelativeTimeEs } from '../utils/celebration';
+import { playRechargeSuccessSound, playTone } from '../utils/sound';
 
 interface AdminDashboardData {
-  recargazoConfigured: boolean;
-  recargazoBalance: { balance: number; balanceRaw: string; currency: string } | null;
+  centralOneConfigured?: boolean;
+  centralOneBalance?: {
+    currency: string;
+    availableBalance: number;
+    availableBalanceRaw: string;
+    heldBalanceRaw: string;
+    totalBalanceRaw: string;
+  } | null;
+  centralOneMaskedKey?: string;
   testMode: boolean;
+  adminUsername?: string | null;
+  catalogStats?: {
+    totalAll: number;
+    totalActive: number;
+    gamesCount: number;
+    giftCardsCount: number;
+    brandsCount: number;
+  };
   products: Array<{
     id: string;
     nombre: string;
@@ -17,6 +49,9 @@ interface AdminDashboardData {
     margen_pct: number;
     activo: number;
     sku_proveedor: string;
+    provider_name?: string;
+    product_type?: string;
+    brand?: string;
   }>;
   orders: Array<{
     id: string;
@@ -71,6 +106,9 @@ interface AdminDashboardData {
     pausadoPorPresupuesto: boolean;
     dinamicasActivas: boolean;
   };
+  adminNotifications?: AdminNotificationItem[];
+  unreadNotifications?: number;
+  notificationConfig?: NotificationConfig;
 }
 
 interface AdminPanelProps {
@@ -81,52 +119,160 @@ interface AdminPanelProps {
 
 export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: AdminPanelProps) {
   const [authConfigured, setAuthConfigured] = useState<boolean | null>(null);
+  const [configuredUsername, setConfiguredUsername] = useState<string | null>(null);
+  const [username, setUsername] = useState('');
   const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(false);
-  const [activeTab, setActiveTab] = useState<'orders' | 'skus' | 'logs'>('orders');
+  const [activeTab, setActiveTab] = useState<'orders' | 'notifications' | 'skus' | 'logs'>('orders');
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
   const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
   const [usdRateDraft, setUsdRateDraft] = useState('4250');
 
+  // Notificaciones en vivo (SSE + Browser Notification API + Telegram/Webhook)
+  const [notifications, setNotifications] = useState<AdminNotificationItem[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [liveAlert, setLiveAlert] = useState<AdminNotificationItem | null>(null);
+  const [browserNotifPermission, setBrowserNotifPermission] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+  const [telegramTokenDraft, setTelegramTokenDraft] = useState('');
+  const [telegramChatIdDraft, setTelegramChatIdDraft] = useState('');
+  const [webhookUrlDraft, setWebhookUrlDraft] = useState('');
+  const [savingNotifConfig, setSavingNotifConfig] = useState(false);
+  const [centralOneKeyDraft, setCentralOneKeyDraft] = useState('');
+  const [savingCentralOne, setSavingCentralOne] = useState(false);
+  const [autoApproveMaxDraft, setAutoApproveMaxDraft] = useState('250000');
+  const [skuSearchDraft, setSkuSearchDraft] = useState('');
+  const lastAlertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
-    void apiFetch<{ configured: boolean }>('/api/admin/auth-status').then((res) => {
-      if (res.ok) setAuthConfigured(res.data.configured);
-    });
+    void apiFetch<{ configured: boolean; adminUsername?: string | null }>('/api/admin/auth-status').then(
+      (res) => {
+        if (res.ok) {
+          setAuthConfigured(res.data.configured);
+          setConfiguredUsername(res.data.adminUsername || null);
+          if (res.data.configured && res.data.adminUsername) {
+            setUsername(res.data.adminUsername);
+          }
+        }
+      }
+    );
   }, []);
 
-  const loadDashboard = useCallback(async () => {
-    if (!adminToken) return;
-    setLoading(true);
-    const res = await apiFetch<AdminDashboardData & { error?: string }>('/api/admin/dashboard', {
-      adminToken,
-    });
-    setLoading(false);
-    if (!res.ok) {
-      if (res.status === 401) onSetAdminToken(null);
-      return;
-    }
-    setDashboard(res.data);
-    setUsdRateDraft(res.data.settings.usd_cop_rate || '4250');
-    const drafts: Record<string, string> = {};
-    for (const p of res.data.products) drafts[p.id] = String(p.precio_venta_cop);
-    setPriceDrafts(drafts);
-  }, [adminToken, onSetAdminToken]);
+  const loadDashboard = useCallback(
+    async (productQuery?: string) => {
+      if (!adminToken) return;
+      setLoading(true);
+      const qVal = (productQuery ?? '').trim();
+      const url = qVal
+        ? `/api/admin/dashboard?productQ=${encodeURIComponent(qVal)}`
+        : '/api/admin/dashboard';
+      const res = await apiFetch<AdminDashboardData & { error?: string }>(url, {
+        adminToken,
+      });
+      setLoading(false);
+      if (!res.ok) {
+        if (res.status === 401) onSetAdminToken(null);
+        return;
+      }
+      setDashboard(res.data);
+      setUsdRateDraft(res.data.settings.usd_cop_rate || '4250');
+      setAutoApproveMaxDraft(res.data.settings.auto_approve_max_cop || '250000');
+      const drafts: Record<string, string> = {};
+      for (const p of res.data.products) drafts[p.id] = String(p.precio_venta_cop);
+      setPriceDrafts(drafts);
+
+      if (Array.isArray(res.data.adminNotifications)) {
+        setNotifications(res.data.adminNotifications);
+      }
+      if (typeof res.data.unreadNotifications === 'number') {
+        setUnreadCount(res.data.unreadNotifications);
+      }
+      if (res.data.notificationConfig) {
+        setTelegramChatIdDraft(res.data.notificationConfig.telegramChatId || '');
+        setWebhookUrlDraft(res.data.notificationConfig.webhookUrl || '');
+      }
+    },
+    [adminToken, onSetAdminToken]
+  );
 
   useEffect(() => {
     if (adminToken) void loadDashboard();
   }, [adminToken, loadDashboard]);
 
+  // Suscripción SSE en tiempo real para pedidos nuevos y comprobantes Bre-B
+  useEffect(() => {
+    if (!adminToken || typeof EventSource === 'undefined') return;
+    const es = new EventSource(`/api/admin/notifications/stream?token=${encodeURIComponent(adminToken)}`);
+
+    es.addEventListener('order_alert', (evt) => {
+      try {
+        const item = JSON.parse((evt as MessageEvent).data) as AdminNotificationItem;
+        playTone('win');
+        setNotifications((prev) => [item, ...prev].slice(0, 40));
+        setUnreadCount((c) => c + 1);
+        setLiveAlert(item);
+
+        if (lastAlertTimerRef.current) clearTimeout(lastAlertTimerRef.current);
+        lastAlertTimerRef.current = setTimeout(() => setLiveAlert(null), 12000);
+
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+          try {
+            new Notification(item.titulo, { body: item.mensaje });
+          } catch {
+            // Ignorar si el navegador restringe notificaciones en iframe
+          }
+        }
+        void loadDashboard();
+      } catch {
+        // Ignorar eventos malformados
+      }
+    });
+
+    es.onerror = () => {
+      // EventSource reintenta automáticamente ante reconexiones del servidor
+    };
+
+    return () => {
+      if (lastAlertTimerRef.current) clearTimeout(lastAlertTimerRef.current);
+      es.close();
+    };
+  }, [adminToken, loadDashboard]);
+
+  const requestDesktopAlerts = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setActionMsg('Tu navegador no soporta notificaciones nativas; las alertas en vivo aquí sí están activas.');
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setBrowserNotifPermission(perm);
+      setActionMsg(
+        perm === 'granted'
+          ? 'Alertas de escritorio activadas. Recibirás avisos inmediatos por cada pedido.'
+          : 'Permiso de navegador no concedido; seguirás viendo y escuchando alertas dentro del panel.'
+      );
+    } catch {
+      setActionMsg('No se pudo solicitar permiso de notificaciones en este visor.');
+    }
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     const endpoint = authConfigured ? '/api/admin/login' : '/api/admin/bootstrap';
-    const { ok, data } = await apiFetch<{ ok?: boolean; token?: string; error?: string }>(endpoint, {
+    const { ok, data } = await apiFetch<{
+      ok?: boolean;
+      token?: string;
+      adminUsername?: string;
+      error?: string;
+    }>(endpoint, {
       method: 'POST',
-      body: JSON.stringify({ passcode }),
+      body: JSON.stringify({ username: username.trim(), passcode }),
     });
     if (!ok || !data.token) {
       setAuthError(data.error || 'No se pudo autenticar.');
@@ -135,6 +281,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
     }
     setPasscode('');
     setAuthConfigured(true);
+    setConfiguredUsername(data.adminUsername || username.trim());
     playTone('success');
     onSetAdminToken(data.token);
   };
@@ -151,8 +298,52 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
       playTone('error');
     } else {
       setActionMsg(`Orden ${orderRef} actualizada (${data.estado || action}).`);
-      playTone('success');
+      if (data.estado === 'completed') {
+        playRechargeSuccessSound();
+      } else {
+        playTone('success');
+      }
+      onCatalogUpdated();
     }
+    void loadDashboard();
+  };
+
+  const handleMarkAllRead = async () => {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/notifications/read-all', { method: 'POST', adminToken });
+    setNotifications((prev) => prev.map((n) => ({ ...n, leida: 1 })));
+    setUnreadCount(0);
+  };
+
+  const handleSaveNotifConfig = async (sendTest: boolean) => {
+    if (!adminToken) return;
+    setSavingNotifConfig(true);
+    const res = await apiFetch<{ ok?: boolean; config?: NotificationConfig; error?: string }>(
+      '/api/admin/notifications/config',
+      {
+        method: 'POST',
+        adminToken,
+        body: JSON.stringify({
+          telegramBotToken: telegramTokenDraft,
+          telegramChatId: telegramChatIdDraft,
+          webhookUrl: webhookUrlDraft,
+          sendTest,
+        }),
+      }
+    );
+    setSavingNotifConfig(false);
+    if (!res.ok) {
+      setActionMsg(res.data.error || 'No se pudo guardar la configuración de notificaciones.');
+      playTone('error');
+      return;
+    }
+    setTelegramTokenDraft('');
+    setActionMsg(
+      sendTest
+        ? 'Configuración guardada y notificación de prueba enviada.'
+        : 'Configuración de alertas externas guardada.'
+    );
+    playTone('success');
     void loadDashboard();
   };
 
@@ -184,13 +375,44 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
     void loadDashboard();
   };
 
-  const handleSyncRecargazo = async () => {
+  const handleSyncCatalog = async () => {
     if (!adminToken) return;
-    const { data } = await apiFetch<{ message?: string }>('/api/admin/sync-catalog', {
+    const { ok, data } = await apiFetch<{ ok?: boolean; message?: string }>('/api/admin/sync-catalog', {
       method: 'POST',
       adminToken,
     });
     setActionMsg(data.message || 'Sincronización ejecutada.');
+    if (ok) playTone('success');
+    else playTone('error');
+    onCatalogUpdated();
+    void loadDashboard();
+  };
+
+  const handleCentralOneAction = async (payload: {
+    apiKey?: string;
+    clearKey?: boolean;
+    syncCatalog?: boolean;
+  }) => {
+    if (!adminToken) return;
+    setSavingCentralOne(true);
+    setActionMsg(null);
+    const { ok, data } = await apiFetch<{ ok?: boolean; message?: string; error?: string }>(
+      '/api/admin/providers/centralone',
+      {
+        method: 'POST',
+        adminToken,
+        body: JSON.stringify(payload),
+      }
+    );
+    setSavingCentralOne(false);
+    if (!ok) {
+      setActionMsg(data.error || 'No se pudo conectar con Central One Global.');
+      playTone('error');
+      return;
+    }
+    if (payload.apiKey) setCentralOneKeyDraft('');
+    setActionMsg(data.message || 'Central One Global actualizado.');
+    playTone('success');
     onCatalogUpdated();
     void loadDashboard();
   };
@@ -209,14 +431,18 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
 
   const handleViewProof = async (proofUrl: string) => {
     if (!adminToken) return;
-    const res = await fetch(proofUrl, { headers: { Authorization: `Bearer ${adminToken}` } });
-    if (!res.ok) {
+    try {
+      const res = await fetch(proofUrl, { headers: { Authorization: `Bearer ${adminToken}` } });
+      if (!res.ok) {
+        setActionMsg('No se pudo cargar la vista previa del comprobante.');
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      setProofPreviewUrl(objUrl);
+    } catch {
       setActionMsg('No se pudo cargar la vista previa del comprobante.');
-      return;
     }
-    const blob = await res.blob();
-    const objUrl = URL.createObjectURL(blob);
-    setProofPreviewUrl(objUrl);
   };
 
   if (!adminToken) {
@@ -228,20 +454,41 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
         >
           <div className="flex items-center gap-2.5 text-orange-500">
             <Lock className="h-5 w-5" />
-            <span className="text-xs font-semibold">Acceso protegido por rol</span>
+            <span className="text-xs font-semibold">
+              {authConfigured === false
+                ? 'Cuenta única de administrador (1 sola vez)'
+                : 'Acceso exclusivo del único administrador'}
+            </span>
           </div>
 
           <div>
             <h1 className="font-display text-2xl font-bold text-slate-950 dark:text-white">
               {authConfigured === false
-                ? 'Configurar clave inicial de Administrador'
-                : 'Panel de Administración'}
+                ? 'Crear único usuario Administrador'
+                : 'Panel del Único Administrador'}
             </h1>
             <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
               {authConfigured === false
-                ? 'Define tu contraseña de administrador (mínimo 6 caracteres) o configura ADMIN_PASSCODE en las variables del servidor.'
-                : 'Ingresa tu contraseña de administrador para gestionar órdenes, comprobantes Bre-B y márgenes.'}
+                ? 'Solo se permite crear 1 usuario administrador en toda la plataforma para aceptar recargas Bre-B y recibir alertas.'
+                : `Ingresa con el usuario administrador autorizado${configuredUsername ? ` (${configuredUsername})` : ''} para aprobar recargas y ver alertas.`}
             </p>
+          </div>
+
+          <div>
+            <label htmlFor="admin-user" className="block text-xs font-semibold mb-1.5">
+              Usuario o correo del Administrador
+            </label>
+            <input
+              id="admin-user"
+              type="text"
+              required
+              minLength={3}
+              maxLength={64}
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="Ej: admin-booyah o admin@tudominio.com"
+              className="min-h-[46px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3.5 text-sm focus:border-orange-500 focus:outline-none"
+            />
           </div>
 
           <div>
@@ -270,7 +517,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
             type="submit"
             className="w-full min-h-[46px] rounded-xl bg-orange-500 px-5 py-2.5 text-sm font-semibold text-white hover:bg-orange-600 transition-colors"
           >
-            {authConfigured === false ? 'Crear clave y entrar' : 'Ingresar al panel'}
+            {authConfigured === false ? 'Crear único administrador y entrar' : 'Ingresar al panel'}
           </button>
         </form>
       </div>
@@ -286,32 +533,87 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
     );
   }
 
-  const pendingManualCount = dashboard.orders.filter((o) => o.estado === 'pending_verification').length;
+  const pendingOrders = dashboard.orders.filter((o) => o.estado === 'pending_verification');
+  const pendingManualCount = pendingOrders.length;
+  const autoApproveEnabled = dashboard.settings.auto_approve_breb !== '0';
 
   return (
     <div className="mx-auto max-w-[1240px] px-4 sm:px-6 py-8 sm:py-10 space-y-8">
+      {/* Banner de alerta en vivo cuando entra un nuevo pedido */}
+      {liveAlert && (
+        <div className="rounded-2xl border border-orange-500/60 bg-gradient-to-r from-orange-500/18 via-amber-500/10 to-emerald-500/10 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+          <div className="flex items-start sm:items-center gap-3">
+            <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-orange-500 text-white shrink-0 animate-pulse">
+              <BellRing className="h-5 w-5" />
+            </span>
+            <div>
+              <p className="text-sm font-bold text-slate-950 dark:text-white">{liveAlert.titulo}</p>
+              <p className="text-xs text-slate-700 dark:text-slate-300">{liveAlert.mensaje}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('orders');
+                setLiveAlert(null);
+              }}
+              className="min-h-[40px] rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600"
+            >
+              Ver órdenes
+            </button>
+            <button
+              type="button"
+              onClick={() => setLiveAlert(null)}
+              aria-label="Cerrar alerta"
+              className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-300 dark:border-white/[0.14]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Cabecera Admin */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-950 dark:text-white">
-            Consola Operativa BooyahDrop
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-950 dark:text-white">
+              Consola Operativa BooyahDrop
+            </h1>
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+              <UserCheck className="h-3.5 w-3.5" />
+              Único Admin: {dashboard.adminUsername || configuredUsername || 'admin'}
+            </span>
+          </div>
           <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-            Orquestador Recargazo ({dashboard.testMode ? 'Modo Test Activo' : 'Modo Producción'}) ·{' '}
-            {dashboard.recargazoConfigured
-              ? 'RECARGAZO_API_KEY conectada'
-              : 'RECARGAZO_API_KEY pendiente en entorno'}
+            Central One Global ({dashboard.testMode ? 'Test' : 'Producción'}:{' '}
+            {dashboard.centralOneConfigured ? 'Conectado' : 'Pendiente de API Key'}) · Catálogo activo:{' '}
+            {(dashboard.catalogStats?.totalActive ?? dashboard.products.length).toLocaleString('es-CO')} productos
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={handleSyncRecargazo}
+            onClick={requestDesktopAlerts}
+            className={`min-h-[42px] inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition-colors ${
+              browserNotifPermission === 'granted'
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                : 'border-orange-500/40 bg-orange-500/10 text-orange-600 dark:text-orange-300 hover:bg-orange-500/20'
+            }`}
+          >
+            <Bell className="h-4 w-4" />
+            {browserNotifPermission === 'granted' ? 'Alertas escritorio activas' : 'Activar alertas navegador'}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSyncCatalog}
             className="min-h-[42px] inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-white/[0.14] px-4 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05]"
           >
             <RefreshCw className="h-4 w-4 text-blue-500" />
-            Sincronizar Recargazo
+            Sincronizar Catálogo
           </button>
 
           <button
@@ -346,19 +648,38 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
 
       {/* KPIs tabulares */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5">
-          <p className="text-xs text-slate-500">Saldo en Recargazo</p>
-          <p className="font-mono-num text-2xl font-extrabold text-slate-950 dark:text-white mt-1">
-            {dashboard.recargazoBalance
-              ? `${dashboard.recargazoBalance.balanceRaw} ${dashboard.recargazoBalance.currency}`
-              : 'Sin conexión'}
-          </p>
+        <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-2">
+          <div>
+            <p className="text-[11px] text-slate-500">Saldo Central One Global (Proveedor único)</p>
+            <p className="font-mono-num text-xl font-extrabold text-emerald-500 mt-0.5">
+              {dashboard.centralOneBalance
+                ? `${Number(dashboard.centralOneBalance.availableBalanceRaw).toFixed(2)} ${dashboard.centralOneBalance.currency}`
+                : dashboard.centralOneConfigured
+                ? 'Error al consultar'
+                : 'Sin API Key'}
+            </p>
+          </div>
+          <div className="pt-2 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between text-[11px]">
+            <span className="text-slate-500">Juegos / Tarjetas</span>
+            <span className="font-mono-num font-bold text-slate-800 dark:text-slate-200">
+              {dashboard.catalogStats
+                ? `${dashboard.catalogStats.gamesCount.toLocaleString('es-CO')} / ${dashboard.catalogStats.giftCardsCount.toLocaleString('es-CO')}`
+                : `${dashboard.products.length} SKUs`}
+            </span>
+          </div>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5">
-          <p className="text-xs text-slate-500">Comprobantes por aprobar</p>
-          <p className="font-mono-num text-2xl font-extrabold text-orange-500 mt-1">
-            {pendingManualCount}
+        <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-1.5">
+          <p className="text-xs text-slate-500">Auto-entrega Bre-B</p>
+          <p
+            className={`font-display text-lg font-extrabold ${
+              autoApproveEnabled ? 'text-emerald-500' : 'text-amber-500'
+            }`}
+          >
+            {autoApproveEnabled ? 'ACTIVA (sin espera)' : 'PAUSADA (manual)'}
+          </p>
+          <p className="text-[11px] text-slate-500 font-mono-num">
+            Tope auto: {formatCop(Number(autoApproveMaxDraft || 250000))} · Pendientes: {pendingManualCount}
           </p>
         </div>
 
@@ -406,10 +727,19 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
       )}
 
       {/* Tabs de administración */}
-      <div className="flex items-center gap-2 border-b border-slate-200 dark:border-white/[0.08] pb-3">
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-white/[0.08] pb-3">
         {[
-          { id: 'orders' as const, label: `Órdenes (${dashboard.orders.length})` },
-          { id: 'skus' as const, label: `Márgenes y Catálogo (${dashboard.products.length})` },
+          { id: 'orders' as const, label: `Recargas y Órdenes (${dashboard.orders.length})` },
+          {
+            id: 'notifications' as const,
+            label: `Notificaciones${unreadCount > 0 ? ` (${unreadCount} nuevas)` : ''}`,
+          },
+          {
+            id: 'skus' as const,
+            label: `Márgenes y Catálogo (${(
+              dashboard.catalogStats?.totalActive ?? dashboard.products.length
+            ).toLocaleString('es-CO')})`,
+          },
           { id: 'logs' as const, label: 'Llamadas Proveedor & Auditoría' },
         ].map((t) => (
           <button
@@ -429,178 +759,549 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
 
       {/* Tab Órdenes */}
       {activeTab === 'orders' && (
-        <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500">
-              <tr>
-                <th className="p-3.5">Referencia</th>
-                <th className="p-3.5">Jugador</th>
-                <th className="p-3.5">Paquete</th>
-                <th className="p-3.5">Pago / Origen</th>
-                <th className="p-3.5">Monto</th>
-                <th className="p-3.5">Estado</th>
-                <th className="p-3.5">Acciones</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
-              {dashboard.orders.map((o) => (
-                <tr key={o.id} className="hover:bg-slate-50 dark:hover:bg-white/[0.02]">
-                  <td className="p-3.5 font-mono-num font-semibold">
-                    {o.order_ref}
-                    {o.provider_order_id && (
-                      <p className="text-[10px] text-slate-500">Prov: {o.provider_order_id.slice(0, 8)}</p>
-                    )}
-                  </td>
-                  <td className="p-3.5">
-                    <p className="font-semibold">{o.nick_verificado}</p>
-                    <p className="font-mono-num text-slate-500">{o.player_id}</p>
-                  </td>
-                  <td className="p-3.5">{o.product_name}</td>
-                  <td className="p-3.5">
-                    <p>{o.metodo_pago}</p>
-                    <p className="text-slate-500">{o.origen}</p>
-                    {o.fallback_doc_or_phone && (
-                      <p className="text-[10px] text-blue-500">Doc/Cel: {o.fallback_doc_or_phone}</p>
-                    )}
-                  </td>
-                  <td className="p-3.5 font-mono-num font-semibold">
-                    {o.origen === 'canje' ? 'Canje' : formatCop(o.monto_cop)}
-                  </td>
-                  <td className="p-3.5 font-semibold">
-                    <span
-                      className={
-                        o.estado === 'completed'
-                          ? 'text-emerald-500'
-                          : o.estado === 'pending_verification' || o.estado === 'manual_review'
-                          ? 'text-amber-500'
-                          : o.estado === 'failed' || o.estado === 'refunded'
-                          ? 'text-red-500'
-                          : 'text-blue-500'
-                      }
-                    >
-                      {o.estado}
-                    </span>
-                  </td>
-                  <td className="p-3.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
+        <div className="space-y-6">
+          {/* Control rápido de auto-entrega sin aprobación manual */}
+          <section className="rounded-2xl border border-emerald-500/35 bg-white dark:bg-[#11151E] p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                  Auto-entrega automática sin aprobación manual
+                </h2>
+                <span
+                  className={`rounded-lg px-2.5 py-0.5 text-[11px] font-bold ${
+                    autoApproveEnabled
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {autoApproveEnabled ? 'Activa 24/7' : 'Pausada'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl">
+                Cuando está activa, apenas el cliente sube un comprobante válido (imagen JPG/PNG/WEBP o PDF real y no duplicado) dentro del tope en COP, el pedido se acredita automáticamente al instante sin esperar tu clic. Si falta saldo USD, pasa a revisión manual.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="auto-max-cop" className="text-[11px] font-semibold text-slate-500">
+                  Tope COP:
+                </label>
+                <input
+                  id="auto-max-cop"
+                  type="number"
+                  min={1000}
+                  step={5000}
+                  value={autoApproveMaxDraft}
+                  onChange={(e) => setAutoApproveMaxDraft(e.target.value)}
+                  className="min-h-[38px] w-28 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-2.5 text-xs font-mono-num"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleUpdateSettings({ autoApproveMaxCop: Number(autoApproveMaxDraft) })
+                  }
+                  className="min-h-[38px] rounded-xl border border-slate-300 dark:border-white/[0.14] px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05]"
+                >
+                  Guardar tope
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleUpdateSettings({ autoApproveBreb: !autoApproveEnabled })}
+                className={`min-h-[38px] inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-semibold text-white transition-colors ${
+                  autoApproveEnabled
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                {autoApproveEnabled ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5" /> Pausar auto-entrega
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" /> Activar auto-entrega
+                  </>
+                )}
+              </button>
+            </div>
+          </section>
+
+          {pendingOrders.length > 0 && (
+            <section className="rounded-2xl border border-amber-500/40 bg-amber-500/5 p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                  Recargas Bre-B esperando revisión ({pendingOrders.length})
+                </h2>
+                <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                  Verifica comprobante y acepta para despachar al ID
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {pendingOrders.map((o) => (
+                  <div
+                    key={o.id}
+                    className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-0.5 text-xs">
+                      <p className="font-mono-num font-bold text-slate-950 dark:text-white">
+                        {o.order_ref} · {formatCop(o.monto_cop)}
+                      </p>
+                      <p className="text-slate-700 dark:text-slate-300 font-semibold">
+                        {o.nick_verificado} (ID <span className="font-mono-num">{o.player_id}</span>)
+                      </p>
+                      <p className="text-slate-500">{o.product_name}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       {o.comprobante_url && (
                         <button
                           type="button"
                           onClick={() => handleViewProof(o.comprobante_url!)}
-                          className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/[0.14] px-2.5 py-1 text-[11px] font-semibold"
+                          className="min-h-[38px] inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/[0.14] px-3 py-1.5 text-xs font-semibold"
                         >
-                          <Eye className="h-3.5 w-3.5" /> Ver
+                          <Eye className="h-3.5 w-3.5" /> Comprobante
                         </button>
                       )}
-                      {o.estado === 'pending_verification' && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => runOrderAction(o.order_ref, 'approve')}
-                            className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
-                          >
-                            <Check className="h-3.5 w-3.5" /> Aprobar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => runOrderAction(o.order_ref, 'reject')}
-                            className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white"
-                          >
-                            <X className="h-3.5 w-3.5" /> Rechazar
-                          </button>
-                        </>
-                      )}
-                      {(o.estado === 'manual_review' || o.estado === 'failed') && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => runOrderAction(o.order_ref, 'retry')}
-                            className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white"
-                          >
-                            <RotateCcw className="h-3.5 w-3.5" /> Reintentar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => runOrderAction(o.order_ref, 'refund')}
-                            className="min-h-[34px] rounded-lg border border-red-500/40 px-2.5 py-1 text-[11px] font-semibold text-red-500"
-                          >
-                            Reembolsar
-                          </button>
-                        </>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => runOrderAction(o.order_ref, 'approve')}
+                        className="min-h-[38px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                      >
+                        <Check className="h-3.5 w-3.5" /> Aceptar recarga
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => runOrderAction(o.order_ref, 'reject')}
+                        className="min-h-[38px] inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+                      >
+                        <X className="h-3.5 w-3.5" /> Rechazar
+                      </button>
                     </div>
-                  </td>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500">
+                <tr>
+                  <th className="p-3.5">Referencia</th>
+                  <th className="p-3.5">Jugador</th>
+                  <th className="p-3.5">Paquete</th>
+                  <th className="p-3.5">Pago / Origen</th>
+                  <th className="p-3.5">Monto</th>
+                  <th className="p-3.5">Estado</th>
+                  <th className="p-3.5">Acciones</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                {dashboard.orders.map((o) => (
+                  <tr key={o.id} className="hover:bg-slate-50 dark:hover:bg-white/[0.02]">
+                    <td className="p-3.5 font-mono-num font-semibold">
+                      {o.order_ref}
+                      {o.provider_order_id && (
+                        <p className="text-[10px] text-slate-500">Prov: {o.provider_order_id.slice(0, 8)}</p>
+                      )}
+                    </td>
+                    <td className="p-3.5">
+                      <p className="font-semibold">{o.nick_verificado}</p>
+                      <p className="font-mono-num text-slate-500">{o.player_id}</p>
+                    </td>
+                    <td className="p-3.5">{o.product_name}</td>
+                    <td className="p-3.5">
+                      <p>{o.metodo_pago}</p>
+                      <p className="text-slate-500">{o.origen}</p>
+                      {o.fallback_doc_or_phone && (
+                        <p className="text-[10px] text-blue-500">Doc/Cel: {o.fallback_doc_or_phone}</p>
+                      )}
+                    </td>
+                    <td className="p-3.5 font-mono-num font-semibold">
+                      {o.origen === 'canje' ? 'Canje' : formatCop(o.monto_cop)}
+                    </td>
+                    <td className="p-3.5 font-semibold">
+                      <span
+                        className={
+                          o.estado === 'completed'
+                            ? 'text-emerald-500'
+                            : o.estado === 'pending_verification' || o.estado === 'manual_review'
+                            ? 'text-amber-500'
+                            : o.estado === 'failed' || o.estado === 'refunded'
+                            ? 'text-red-500'
+                            : 'text-blue-500'
+                        }
+                      >
+                        {o.estado}
+                      </span>
+                    </td>
+                    <td className="p-3.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {o.comprobante_url && (
+                          <button
+                            type="button"
+                            onClick={() => handleViewProof(o.comprobante_url!)}
+                            className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/[0.14] px-2.5 py-1 text-[11px] font-semibold"
+                          >
+                            <Eye className="h-3.5 w-3.5" /> Ver
+                          </button>
+                        )}
+                        {o.estado === 'pending_verification' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => runOrderAction(o.order_ref, 'approve')}
+                              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                            >
+                              <Check className="h-3.5 w-3.5" /> Aprobar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => runOrderAction(o.order_ref, 'reject')}
+                              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                            >
+                              <X className="h-3.5 w-3.5" /> Rechazar
+                            </button>
+                          </>
+                        )}
+                        {(o.estado === 'manual_review' || o.estado === 'failed') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => runOrderAction(o.order_ref, 'retry')}
+                              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" /> Reintentar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => runOrderAction(o.order_ref, 'refund')}
+                              className="min-h-[34px] rounded-lg border border-red-500/40 px-2.5 py-1 text-[11px] font-semibold text-red-500"
+                            >
+                              Reembolsar
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Tab Notificaciones y Alertas Externas */}
+      {activeTab === 'notifications' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                Historial de alertas de pedidos
+              </h2>
+              {unreadCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleMarkAllRead}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-white/[0.14] px-3 py-1 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05]"
+                >
+                  <CheckCheck className="h-3.5 w-3.5 text-emerald-500" />
+                  Marcar todas leídas
+                </button>
+              )}
+            </div>
+
+            {notifications.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4">
+                Aún no se han registrado pedidos. Apenas un jugador cree un pedido o suba comprobante Bre-B aparecerá aquí en vivo.
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-[460px] overflow-y-auto">
+                {notifications.map((n) => (
+                  <div
+                    key={n.id}
+                    className={`rounded-xl border px-4 py-3 text-xs space-y-1 ${
+                      n.leida === 0
+                        ? 'border-orange-500/45 bg-orange-500/10'
+                        : 'border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-950 dark:text-white">{n.titulo}</span>
+                      <span className="font-mono-num text-[11px] text-slate-500">
+                        {formatRelativeTimeEs(n.created_at)}
+                      </span>
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-300">{n.mensaje}</p>
+                    {n.order_ref && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('orders')}
+                        className="text-[11px] font-semibold text-orange-500 hover:underline"
+                      >
+                        Ir a aprobar orden {n.order_ref}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-4">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                Enviar avisos a Telegram o Webhook
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                Además de las alertas en vivo aquí y en el navegador, puedes conectar un bot de Telegram o un Webhook (Discord, n8n, Zapier) para enterarte al instante en tu celular cuando hagan un pedido.
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="tg-token" className="block text-xs font-semibold mb-1">
+                  Telegram Bot Token{' '}
+                  {dashboard.notificationConfig?.telegramConfigured && (
+                    <span className="text-emerald-500 font-normal">
+                      (configurado: {dashboard.notificationConfig.telegramTokenMasked})
+                    </span>
+                  )}
+                </label>
+                <input
+                  id="tg-token"
+                  type="password"
+                  value={telegramTokenDraft}
+                  onChange={(e) => setTelegramTokenDraft(e.target.value)}
+                  placeholder="123456789:ABCdef... (de @BotFather)"
+                  className="min-h-[42px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs font-mono-num focus:border-orange-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="tg-chat" className="block text-xs font-semibold mb-1">
+                  Telegram Chat ID
+                </label>
+                <input
+                  id="tg-chat"
+                  type="text"
+                  value={telegramChatIdDraft}
+                  onChange={(e) => setTelegramChatIdDraft(e.target.value)}
+                  placeholder="Ej: 987654321"
+                  className="min-h-[42px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs font-mono-num focus:border-orange-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="wh-url" className="block text-xs font-semibold mb-1">
+                  Webhook URL <span className="text-slate-400 font-normal">(opcional)</span>
+                </label>
+                <input
+                  id="wh-url"
+                  type="url"
+                  value={webhookUrlDraft}
+                  onChange={(e) => setWebhookUrlDraft(e.target.value)}
+                  placeholder="https://discord.com/api/webhooks/..."
+                  className="min-h-[42px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs font-mono-num focus:border-orange-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={savingNotifConfig}
+                  onClick={() => void handleSaveNotifConfig(false)}
+                  className="min-h-[42px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05] disabled:opacity-60"
+                >
+                  Guardar
+                </button>
+                <button
+                  type="button"
+                  disabled={savingNotifConfig}
+                  onClick={() => void handleSaveNotifConfig(true)}
+                  className="min-h-[42px] flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-3 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-60"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Guardar y probar
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
       {/* Tab SKUs y Márgenes */}
       {activeTab === 'skus' && (
-        <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500">
-              <tr>
-                <th className="p-3.5">Paquete / SKU</th>
-                <th className="p-3.5">Costo USDT</th>
-                <th className="p-3.5">Costo COP</th>
-                <th className="p-3.5">Precio Venta COP</th>
-                <th className="p-3.5">Margen Real</th>
-                <th className="p-3.5">Estado</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
-              {dashboard.products.map((p) => (
-                <tr key={p.id}>
-                  <td className="p-3.5">
-                    <p className="font-semibold">{p.nombre}</p>
-                    <p className="font-mono-num text-[10px] text-slate-500">{p.sku_proveedor}</p>
-                  </td>
-                  <td className="p-3.5 font-mono-num">${p.costo_proveedor_usdt.toFixed(2)}</td>
-                  <td className="p-3.5 font-mono-num">{formatCop(p.costo_proveedor_cop)}</td>
-                  <td className="p-3.5">
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="number"
-                        step={500}
-                        aria-label={`Precio COP para ${p.nombre}`}
-                        value={priceDrafts[p.id] ?? String(p.precio_venta_cop)}
-                        onChange={(e) =>
-                          setPriceDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
-                        }
-                        className="min-h-[36px] w-28 rounded-lg border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-2.5 font-mono-num"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleUpdateSkuPrice(p.id)}
-                        className="min-h-[36px] rounded-lg bg-orange-500 px-3 text-[11px] font-semibold text-white hover:bg-orange-600"
-                      >
-                        Guardar
-                      </button>
-                    </div>
-                  </td>
-                  <td
-                    className={`p-3.5 font-mono-num font-bold ${
-                      p.margen_pct < 12 ? 'text-red-500' : 'text-emerald-500'
-                    }`}
+        <div className="space-y-6">
+          <section className="rounded-2xl border border-blue-500/30 bg-white dark:bg-[#11151E] p-5 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                  Conexión API Central One Global (Todos los Juegos y Tarjetas de Regalo)
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  {dashboard.centralOneConfigured
+                    ? `API conectada (${dashboard.centralOneMaskedKey || 'configurada en servidor'}) · Saldo disponible: ${
+                        dashboard.centralOneBalance
+                          ? `${dashboard.centralOneBalance.availableBalanceRaw} ${dashboard.centralOneBalance.currency}`
+                          : 'N/D'
+                      }${
+                        dashboard.catalogStats
+                          ? ` · ${dashboard.catalogStats.gamesCount.toLocaleString('es-CO')} juegos y ${dashboard.catalogStats.giftCardsCount.toLocaleString('es-CO')} tarjetas (${dashboard.catalogStats.brandsCount} marcas)`
+                          : ''
+                      }`
+                    : 'Pega tu llave Bearer (co_live_...) para verificar tu cuenta e importar automáticamente todos los juegos y tarjetas de regalo.'}
+                </p>
+              </div>
+              {dashboard.centralOneConfigured && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={savingCentralOne}
+                    onClick={() => void handleCentralOneAction({ clearKey: true })}
+                    className="min-h-[38px] rounded-xl border border-red-500/35 px-3 py-1.5 text-xs font-semibold text-red-500 hover:bg-red-500/10 disabled:opacity-60"
                   >
-                    {p.margen_pct.toFixed(2)}%
-                  </td>
-                  <td className="p-3.5 font-semibold">
-                    {p.activo === 1 ? (
-                      <span className="inline-flex items-center gap-1 text-emerald-500">
-                        <ShieldCheck className="h-4 w-4" /> Activo
-                      </span>
-                    ) : (
-                      <span className="text-red-500">Inactivo (margen &lt; 12%)</span>
-                    )}
-                  </td>
+                    Desconectar llave
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="password"
+                value={centralOneKeyDraft}
+                onChange={(e) => setCentralOneKeyDraft(e.target.value)}
+                placeholder={
+                  dashboard.centralOneConfigured
+                    ? `Llave activa (${dashboard.centralOneMaskedKey}) — pega otra para reemplazar`
+                    : 'Pega tu CENTRALONE_API_KEY (co_live_...)'
+                }
+                aria-label="Central One Global API Key"
+                className="min-h-[42px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3.5 text-xs font-mono-num focus:border-blue-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={savingCentralOne || !centralOneKeyDraft.trim()}
+                onClick={() => void handleCentralOneAction({ apiKey: centralOneKeyDraft })}
+                className="min-h-[42px] rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {savingCentralOne ? 'Importando...' : 'Guardar API e Importar Catálogo'}
+              </button>
+              <button
+                type="button"
+                disabled={savingCentralOne || !dashboard.centralOneConfigured}
+                onClick={() => void handleCentralOneAction({ syncCatalog: true })}
+                className="min-h-[42px] rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+              >
+                {savingCentralOne ? 'Importando...' : 'Importar todo Central One'}
+              </button>
+            </div>
+          </section>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void loadDashboard(skuSearchDraft);
+            }}
+            className="flex flex-col sm:flex-row gap-2.5"
+          >
+            <input
+              type="search"
+              value={skuSearchDraft}
+              onChange={(e) => setSkuSearchDraft(e.target.value)}
+              placeholder="Buscar producto o marca dentro del catálogo (muestra hasta 200 resultados)..."
+              className="min-h-[42px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-white dark:bg-[#11151E] px-3.5 text-xs focus:border-orange-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="min-h-[42px] rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+            >
+              Buscar SKU
+            </button>
+            {skuSearchDraft && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSkuSearchDraft('');
+                  void loadDashboard('');
+                }}
+                className="min-h-[42px] rounded-xl border border-slate-300 dark:border-white/[0.14] px-4 py-2 text-xs font-semibold"
+              >
+                Limpiar
+              </button>
+            )}
+          </form>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500">
+                <tr>
+                  <th className="p-3.5">Producto / SKU / Proveedor</th>
+                  <th className="p-3.5">Costo USD</th>
+                  <th className="p-3.5">Costo COP</th>
+                  <th className="p-3.5">Precio Venta COP</th>
+                  <th className="p-3.5">Margen Real</th>
+                  <th className="p-3.5">Estado</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                {dashboard.products.map((p) => (
+                  <tr key={p.id}>
+                    <td className="p-3.5">
+                      <p className="font-semibold">{p.nombre}</p>
+                      <p className="font-mono-num text-[10px] text-slate-500">
+                        {p.sku_proveedor} · Central One Global
+                        {p.product_type === 'gift_card' ? ' · Tarjeta Regalo' : ''}
+                      </p>
+                    </td>
+                    <td className="p-3.5 font-mono-num">${p.costo_proveedor_usdt.toFixed(2)}</td>
+                    <td className="p-3.5 font-mono-num">{formatCop(p.costo_proveedor_cop)}</td>
+                    <td className="p-3.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          step={500}
+                          aria-label={`Precio COP para ${p.nombre}`}
+                          value={priceDrafts[p.id] ?? String(p.precio_venta_cop)}
+                          onChange={(e) =>
+                            setPriceDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
+                          }
+                          className="min-h-[36px] w-28 rounded-lg border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-2.5 font-mono-num"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateSkuPrice(p.id)}
+                          className="min-h-[36px] rounded-lg bg-orange-500 px-3 text-[11px] font-semibold text-white hover:bg-orange-600"
+                        >
+                          Guardar
+                        </button>
+                      </div>
+                    </td>
+                    <td
+                      className={`p-3.5 font-mono-num font-bold ${
+                        p.margen_pct < 12 ? 'text-red-500' : 'text-emerald-500'
+                      }`}
+                    >
+                      {p.margen_pct.toFixed(2)}%
+                    </td>
+                    <td className="p-3.5 font-semibold">
+                      {p.activo === 1 ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-500">
+                          <ShieldCheck className="h-4 w-4" /> Activo
+                        </span>
+                      ) : (
+                        <span className="text-red-500">Inactivo (margen &lt; 12%)</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -608,7 +1309,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
       {activeTab === 'logs' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-3">
-            <h2 className="font-display text-base font-bold">Llamadas a Recargazo (provider_calls)</h2>
+            <h2 className="font-display text-base font-bold">Llamadas a Proveedores (provider_calls)</h2>
             <div className="space-y-2 max-h-96 overflow-y-auto text-[11px] font-mono-num">
               {dashboard.providerCalls.length === 0 ? (
                 <p className="text-slate-500">Sin llamadas registradas aún.</p>

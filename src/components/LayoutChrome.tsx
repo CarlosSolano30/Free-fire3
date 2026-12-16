@@ -1,6 +1,8 @@
-import React from 'react';
-import { Award, Coins, Gamepad2, HelpCircle, ShoppingBag, Volume2, VolumeX, Sun, Moon } from 'lucide-react';
+import React, { useState } from 'react';
+import { Coins, Crown, Gamepad2, HelpCircle, History, ShoppingBag, SlidersHorizontal, Volume2, VolumeX, Sun, Moon } from 'lucide-react';
 import { playTone } from '../utils/sound';
+import { SoundCustomizer } from './SoundCustomizer';
+import { SupportChatWidget } from './SupportChatWidget';
 
 export type AppRoute =
   | 'home'
@@ -8,9 +10,11 @@ export type AppRoute =
   | 'checkout'
   | 'transfer'
   | 'dynamics'
+  | 'vip'
   | 'redeem'
   | 'orders'
   | 'result'
+  | 'about'
   | 'support'
   | 'admin';
 
@@ -68,11 +72,15 @@ export function LayoutChrome({
   onToggleMute,
   children,
 }: LayoutChromeProps) {
-  const navLinks: Array<{ route: AppRoute; label: string }> = [
+  const [soundModalOpen, setSoundModalOpen] = useState(false);
+
+  const navLinks: Array<{ route: AppRoute; label: string; featured?: boolean }> = [
     { route: 'home', label: 'Catálogo' },
     { route: 'dynamics', label: 'Dinámicas' },
+    { route: 'vip', label: 'Club VIP' },
     { route: 'redeem', label: 'Canje' },
-    { route: 'orders', label: 'Órdenes' },
+    { route: 'orders', label: 'Historial ID', featured: true },
+    { route: 'about', label: 'Sobre nosotros' },
     { route: 'support', label: 'Soporte' },
   ];
 
@@ -95,13 +103,32 @@ export function LayoutChrome({
             Booyah<span className="text-orange-500">Drop</span>
           </button>
 
-          {/* Zona 2: 5 links limpios de una sola línea */}
-          <nav aria-label="Navegación principal" className="hidden md:flex items-center gap-7 text-sm font-medium">
+          {/* Zona 2: Links limpios de una sola línea (con acceso directo destacado a Historial ID y Sobre nosotros) */}
+          <nav aria-label="Navegación principal" className="hidden md:flex items-center gap-5 text-sm font-medium">
             {navLinks.map((item) => {
               const active =
                 currentRoute === item.route ||
                 (item.route === 'home' && ['package', 'checkout', 'transfer'].includes(currentRoute)) ||
                 (item.route === 'orders' && currentRoute === 'result');
+
+              if (item.featured) {
+                return (
+                  <button
+                    key={item.route}
+                    type="button"
+                    onClick={() => handleNav(item.route)}
+                    className={`min-h-[36px] inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 ${
+                      active
+                        ? 'bg-orange-500 text-white shadow-sm'
+                        : 'border border-orange-500/40 bg-orange-500/10 text-orange-600 dark:text-orange-300 hover:bg-orange-500/20'
+                    }`}
+                  >
+                    <History className="h-3.5 w-3.5 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              }
+
               return (
                 <button
                   key={item.route}
@@ -136,6 +163,9 @@ export function LayoutChrome({
         <AppErrorBoundary>{children}</AppErrorBoundary>
       </main>
 
+      {/* Asistente de ayuda flotante */}
+      <SupportChatWidget />
+
       {/* Footer sobrio con controles de accesibilidad (Tema / Sonido) y enlaces legales */}
       <footer className="border-t border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#0D1017] mt-16">
         <div className="mx-auto max-w-[1200px] px-4 sm:px-6 py-10">
@@ -169,19 +199,44 @@ export function LayoutChrome({
                 {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4 text-blue-500" />}
                 {isMuted ? 'Sonido silenciado' : 'Sonido activo'}
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  playTone('click');
+                  setSoundModalOpen((v) => !v);
+                }}
+                aria-expanded={soundModalOpen}
+                className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-white/[0.1] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-orange-500/60 hover:text-orange-500 transition-colors whitespace-nowrap shrink-0"
+              >
+                <SlidersHorizontal className="h-4 w-4 text-orange-500" />
+                Personalizar audio
+              </button>
             </div>
           </div>
 
+          {soundModalOpen && (
+            <div className="mt-6">
+              <SoundCustomizer onClose={() => setSoundModalOpen(false)} />
+            </div>
+          )}
+
           <div className="mt-8 pt-6 border-t border-slate-200 dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-4 text-xs text-slate-600 dark:text-slate-400">
             <div className="flex flex-wrap items-center gap-5">
+              <button type="button" onClick={() => handleNav('vip')} className="hover:text-orange-500 transition-colors font-semibold">
+                Club VIP
+              </button>
+              <button type="button" onClick={() => handleNav('about')} className="hover:text-orange-500 transition-colors font-semibold">
+                Sobre nosotros
+              </button>
+              <button type="button" onClick={() => handleNav('orders')} className="hover:text-orange-500 transition-colors font-semibold">
+                Consultar historial por ID
+              </button>
               <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
                 Términos y Reembolsos
               </button>
               <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
                 Reglamento del Sorteo
-              </button>
-              <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
-                Preguntas Frecuentes
               </button>
               <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
                 Contacto
@@ -197,22 +252,27 @@ export function LayoutChrome({
         aria-label="Navegación móvil"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-white/[0.08] bg-white/95 dark:bg-[#0D1017]/95 backdrop-blur-md"
       >
-        <div className="grid grid-cols-5 h-16 items-center">
+        <div className="grid grid-cols-6 h-16 items-center">
           {[
             { route: 'home' as AppRoute, label: 'Catálogo', Icon: ShoppingBag },
             { route: 'dynamics' as AppRoute, label: 'Dinámicas', Icon: Gamepad2 },
+            { route: 'vip' as AppRoute, label: 'VIP', Icon: Crown },
             { route: 'redeem' as AppRoute, label: 'Canje', Icon: Coins },
-            { route: 'orders' as AppRoute, label: 'Órdenes', Icon: Award },
+            { route: 'orders' as AppRoute, label: 'Historial', Icon: History, featured: true },
             { route: 'support' as AppRoute, label: 'Soporte', Icon: HelpCircle },
-          ].map(({ route, label, Icon }) => {
-            const active = currentRoute === route;
+          ].map(({ route, label, Icon, featured }) => {
+            const active = currentRoute === route || (route === 'orders' && currentRoute === 'result');
             return (
               <button
                 key={route}
                 type="button"
                 onClick={() => handleNav(route)}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
-                  active ? 'text-orange-500' : 'text-slate-600 dark:text-slate-400'
+                  active
+                    ? 'text-orange-500 font-bold'
+                    : featured
+                    ? 'text-orange-600 dark:text-orange-300 font-semibold'
+                    : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
                 <Icon className="h-5 w-5" />

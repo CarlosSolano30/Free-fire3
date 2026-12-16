@@ -8,29 +8,36 @@ import multer from 'multer';
 import { ulid } from 'ulid';
 import { createServer as createViteServer } from 'vite';
 import {
-  getBalance as recargazoGetBalance,
-  getPlayerDetailed as recargazoGetPlayerDetailed,
-  isRecargazoConfigured,
-  RECARGAZO_FREE_FIRE_2_PRODUCT_ID,
-  RECARGAZO_FREE_FIRE_PRODUCT_ID,
-} from './lib/recargazo.ts';
+  getCentralOneBalance,
+  isCentralOneConfigured,
+  testCentralOneBalance,
+} from './lib/centralone.ts';
 import {
+  attachFirebaseUser,
+  type AuthenticatedRequest,
   claimAdminBootstrap,
+  getAdminConfigStatus,
   getClientIp,
   getOrCreateUserId,
-  isAdminConfigured,
+  hashPasswordScrypt,
   requireAdmin,
   signToken,
   verifyAdminPasscode,
+  verifyPasswordScrypt,
   verifyToken,
 } from './server/auth.ts';
+import { askSupportBot, type ChatHistoryTurn } from './server/chatbot.ts';
 import {
   computeActualMarginPct,
   currentPeriodKey,
   db,
   ensureWallet,
+  getAutoApproveSettings,
+  getCentralOneMaskedKey,
   initDatabase,
+  mergeGuestAccountToFirebaseUser,
   recordAuditLog,
+  saveCentralOneApiKey,
 } from './server/db.ts';
 import {
   claimDailyStreak,
@@ -42,10 +49,16 @@ import {
   startServerGameSession,
 } from './server/dynamics.ts';
 import {
+  createAdminNotification,
+  dispatchExternalNotification,
+  getNotificationConfig,
+  registerNotificationSseClient,
+} from './server/notifications.ts';
+import {
   deliverOrderToProvider,
   type OrderRow,
   type ProductRow,
-  syncCatalogFromRecargazo,
+  syncCatalogFromCentralOne,
   updateMissionProgress,
 } from './server/orchestrator.ts';
 import {
@@ -54,6 +67,17 @@ import {
   generateStaticBrebQr,
   verifyGatewayWebhook,
 } from './server/payments.ts';
+import {
+  claimAccumulatedRechargeReward,
+  claimVipMilestone,
+  claimVipMonthlyReward,
+  deliverPendingDiamondReward,
+  getUserVipOverview,
+  getUserVipStats,
+  spinVipRoulette,
+  type VipTierId,
+  type VipWheelType,
+} from './server/vip.ts';
 
 initDatabase();
 
@@ -62,6 +86,8 @@ const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
+
+const formatCopSimple = (n: number) => `$${Number(n || 0).toLocaleString('es-CO')} COP`;
 
 // Rate limiter simple en memoria por clave (IP + ruta)
 const rateBuckets = new Map<string, number[]>();
@@ -79,6 +105,64 @@ function checkRateLimit(key: string, maxRequests: number, windowMs: number): boo
 
 // Configuración de subida de comprobantes Modo B (máximo 5 MB, solo imagen o PDF)
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+
+function verifyUploadedFileMagicBytes(filePath: string, mimeType: string): boolean {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(16);
+    const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 4) return false;
+
+    if (mimeType === 'image/jpeg') {
+      return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    }
+    if (mimeType === 'image/png') {
+      return (
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    }
+    if (mimeType === 'image/webp') {
+      return (
+        bytesRead >= 12 &&
+        buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buf.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
+    }
+    if (mimeType === 'application/pdf') {
+      return buf.subarray(0, 4).toString('ascii') === '%PDF';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function computeFileSha256(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  const data = fs.readFileSync(filePath);
+  hash.update(data);
+  return hash.digest('hex');
+}
+
+function safeUnlink(filePath?: string | null) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // Ignorar fallo de limpieza temporal
+  }
+}
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
@@ -108,21 +192,456 @@ async function bootstrap() {
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
+  app.use('/api', attachFirebaseUser);
 
   // Healthcheck
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, recargazoConfigured: isRecargazoConfigured() });
+    res.json({
+      ok: true,
+      centralOneConfigured: isCentralOneConfigured(),
+      provider: 'centralone',
+    });
   });
 
-  // 1. Catálogo público (precios en COP desde la DB, sin exponer costos internos)
+  // Registro e inicio de sesión propio por ID de Free Fire + contraseña (+ migración de progreso invitado)
+  app.post('/api/auth/register', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`acct-reg:${ip}`, 12, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos. Espera un minuto.' });
+    }
+    const cleanPlayerId = String(req.body?.playerId || req.body?.favoritePlayerId || '')
+      .replace(/\D+/g, '')
+      .trim();
+    const password = String(req.body?.password || '');
+    const rawDisplayName = String(req.body?.displayName || '').trim().slice(0, 80);
+    const guestUserId = String(req.body?.guestUserId || '').trim();
+
+    if (!/^\d{5,16}$/.test(cleanPlayerId)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Ingresa un ID numérico de Free Fire válido (5 a 16 dígitos).',
+      });
+    }
+    if (password.length < 4 || password.length > 120) {
+      return res.status(400).json({
+        ok: false,
+        error: 'La contraseña debe tener entre 4 y 120 caracteres.',
+      });
+    }
+
+    const exists = db
+      .prepare(`SELECT id FROM user_accounts WHERE player_id = ?`)
+      .get(cleanPlayerId);
+    if (exists) {
+      return res.status(409).json({
+        ok: false,
+        error: 'Este ID de Free Fire ya tiene cuenta creada. Inicia sesión con tu ID.',
+      });
+    }
+
+    let resolvedNick = '';
+    try {
+      const priorOrder = db
+        .prepare(
+          `SELECT nick_verificado FROM orders
+           WHERE player_id = ? AND nick_verificado != '' AND nick_verificado NOT LIKE 'Jugador #%'
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(cleanPlayerId) as { nick_verificado: string } | undefined;
+      if (priorOrder?.nick_verificado) {
+        resolvedNick = priorOrder.nick_verificado.trim().slice(0, 64);
+      }
+    } catch {
+      resolvedNick = '';
+    }
+
+    const displayName = resolvedNick || rawDisplayName || `Jugador ${cleanPlayerId.slice(-4)}`;
+    const acctId = ulid().toLowerCase();
+    const syntheticEmail = `ff_${cleanPlayerId}@booyahdrop.local`;
+    const { hash, salt } = hashPasswordScrypt(password);
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO user_accounts (
+        id, email, player_id, display_name, password_hash, password_salt,
+        favorite_player_id, favorite_nick, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      acctId,
+      syntheticEmail,
+      cleanPlayerId,
+      displayName,
+      hash,
+      salt,
+      cleanPlayerId,
+      resolvedNick || displayName,
+      now,
+      now
+    );
+
+    const targetUserId = `acct_${acctId}`;
+    ensureWallet(targetUserId);
+
+    let merge = { alreadyMerged: false, mergedFichas: 0, mergedOrders: 0 };
+    if (/^usr_[a-zA-Z0-9_-]{4,60}$/.test(guestUserId)) {
+      const m = mergeGuestAccountToFirebaseUser(guestUserId, targetUserId);
+      if (m.ok) merge = m;
+    }
+
+    const token = signToken(
+      { typ: 'customer_account', uid: acctId, email: cleanPlayerId, name: displayName },
+      60 * 60 * 24 * 30
+    );
+
+    return res.status(201).json({
+      ok: true,
+      token,
+      account: {
+        uid: acctId,
+        playerId: cleanPlayerId,
+        email: cleanPlayerId,
+        displayName,
+        favoritePlayerId: cleanPlayerId,
+        favoriteNick: resolvedNick || displayName,
+      },
+      merge,
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`acct-login:${ip}`, 15, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos de inicio de sesión. Espera un minuto.' });
+    }
+    const cleanPlayerId = String(req.body?.playerId || '').replace(/\D+/g, '').trim();
+    const fallbackEmail = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const guestUserId = String(req.body?.guestUserId || '').trim();
+
+    const row = (
+      cleanPlayerId
+        ? db
+            .prepare(
+              `SELECT id, email, player_id, display_name, password_hash, password_salt, favorite_player_id, favorite_nick
+               FROM user_accounts WHERE player_id = ?`
+            )
+            .get(cleanPlayerId)
+        : db
+            .prepare(
+              `SELECT id, email, player_id, display_name, password_hash, password_salt, favorite_player_id, favorite_nick
+               FROM user_accounts WHERE email = ?`
+            )
+            .get(fallbackEmail)
+    ) as
+      | {
+          id: string;
+          email: string;
+          player_id: string | null;
+          display_name: string;
+          password_hash: string;
+          password_salt: string;
+          favorite_player_id: string;
+          favorite_nick: string;
+        }
+      | undefined;
+
+    if (!row || !verifyPasswordScrypt(password, row.password_hash, row.password_salt)) {
+      return res.status(401).json({ ok: false, error: 'ID de Free Fire o contraseña incorrectos.' });
+    }
+
+    const targetUserId = `acct_${row.id}`;
+    ensureWallet(targetUserId);
+
+    let merge = { alreadyMerged: false, mergedFichas: 0, mergedOrders: 0 };
+    if (/^usr_[a-zA-Z0-9_-]{4,60}$/.test(guestUserId)) {
+      const m = mergeGuestAccountToFirebaseUser(guestUserId, targetUserId);
+      if (m.ok) merge = m;
+    }
+
+    const pid = row.player_id || row.favorite_player_id || '';
+    const token = signToken(
+      { typ: 'customer_account', uid: row.id, email: pid || row.email, name: row.display_name },
+      60 * 60 * 24 * 30
+    );
+
+    return res.json({
+      ok: true,
+      token,
+      account: {
+        uid: row.id,
+        playerId: pid,
+        email: pid || row.email,
+        displayName: row.display_name,
+        favoritePlayerId: pid,
+        favoriteNick: row.favorite_nick || row.display_name,
+      },
+      merge,
+    });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const authReq = req as AuthenticatedRequest;
+    if (authReq.accountUser) {
+      const row = db
+        .prepare(
+          `SELECT id, email, player_id, display_name, favorite_player_id, favorite_nick FROM user_accounts WHERE id = ?`
+        )
+        .get(authReq.accountUser.uid) as
+        | {
+            id: string;
+            email: string;
+            player_id: string | null;
+            display_name: string;
+            favorite_player_id: string;
+            favorite_nick: string;
+          }
+        | undefined;
+      if (!row) {
+        return res.status(401).json({ ok: false, error: 'Cuenta no encontrada.' });
+      }
+      const pid = row.player_id || row.favorite_player_id || '';
+      return res.json({
+        ok: true,
+        provider: 'player_id',
+        account: {
+          uid: row.id,
+          playerId: pid,
+          email: pid || row.email,
+          displayName: row.display_name,
+          favoritePlayerId: pid,
+          favoriteNick: row.favorite_nick || row.display_name,
+        },
+      });
+    }
+    return res.json({ ok: true, provider: null, account: null });
+  });
+
+  app.post('/api/auth/favorite-player', (req, res) => {
+    const authReq = req as AuthenticatedRequest;
+    if (!authReq.accountUser) {
+      return res.status(401).json({ ok: false, error: 'Sesión de cuenta requerida.' });
+    }
+    const cleanId = String(req.body?.playerId || '').replace(/\D+/g, '').trim();
+    const cleanNick = String(req.body?.nick || '').trim().slice(0, 64);
+    if (!/^\d{5,16}$/.test(cleanId) || !cleanNick) {
+      return res.status(400).json({ ok: false, error: 'ID y nick requeridos.' });
+    }
+    db.prepare(
+      `UPDATE user_accounts SET favorite_player_id = ?, favorite_nick = ?, updated_at = ? WHERE id = ?`
+    ).run(cleanId, cleanNick, new Date().toISOString(), authReq.accountUser.uid);
+    return res.json({ ok: true });
+  });
+
+  // Unificación segura de progreso de invitado local -> cuenta verificada (Google o Correo)
+  app.post('/api/auth/merge-guest', (req, res) => {
+    const authReq = req as AuthenticatedRequest;
+    const targetUserId = authReq.firebaseUser
+      ? `fb_${authReq.firebaseUser.uid}`
+      : authReq.accountUser
+      ? `acct_${authReq.accountUser.uid}`
+      : null;
+
+    if (!targetUserId) {
+      return res.status(401).json({ ok: false, error: 'Se requiere sesión iniciada para sincronizar.' });
+    }
+    const guestUserId = String(req.body?.guestUserId || '').trim();
+
+    if (!/^usr_[a-zA-Z0-9_-]{4,60}$/.test(guestUserId)) {
+      ensureWallet(targetUserId);
+      return res.json({ ok: true, alreadyMerged: false, mergedFichas: 0, mergedOrders: 0 });
+    }
+
+    const result = mergeGuestAccountToFirebaseUser(guestUserId, targetUserId);
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: 'No fue posible sincronizar los datos previos.' });
+    }
+    if (!result.alreadyMerged && (result.mergedFichas > 0 || result.mergedOrders > 0)) {
+      recordAuditLog(targetUserId, 'guest_account_merged', 'wallets', {
+        guestUserId,
+        mergedFichas: result.mergedFichas,
+        mergedOrders: result.mergedOrders,
+      });
+    }
+    return res.json(result);
+  });
+
+  // 1. Catálogo público paginado y con facetas (precios en COP desde la DB, sin exponer costos internos)
   app.get('/api/catalog', (req, res) => {
-    const region = typeof req.query.region === 'string' ? req.query.region : '';
-    const rows = db
-      .prepare(
-        `SELECT id, nombre, diamantes, region, precio_venta_cop, activo, redemption_coins, image_key, updated_at
-         FROM products WHERE activo = 1 ORDER BY precio_venta_cop ASC`
-      )
-      .all() as Array<{
+    const type = typeof req.query.type === 'string' ? req.query.type.trim() : 'all';
+    const brand = typeof req.query.brand === 'string' ? req.query.brand.trim() : '';
+    const region = typeof req.query.region === 'string' ? req.query.region.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rawCardType = typeof req.query.cardType === 'string' ? req.query.cardType.trim() : 'all';
+    const rawSort = typeof req.query.sort === 'string' ? req.query.sort.trim() : 'recommended';
+    const redeemableOnly = req.query.redeemable === '1';
+
+    const allowedCardTypes = new Set(['all', 'gaming', 'stores', 'streaming', 'prepaid']);
+    const cardType = allowedCardTypes.has(rawCardType) ? rawCardType : 'all';
+
+    const allowedSorts = new Set(['recommended', 'popular', 'price_asc', 'price_desc', 'name_asc']);
+    const sort = allowedSorts.has(rawSort) ? rawSort : 'recommended';
+
+    const rawLimit = Number.parseInt(String(req.query.limit || '48'), 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 120) : 48;
+    const rawOffset = Number.parseInt(String(req.query.offset || '0'), 10);
+    const offset = Number.isFinite(rawOffset) ? Math.max(rawOffset, 0) : 0;
+
+    const giftCardCategorySql = `
+      CASE
+        WHEN LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%netflix%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%spotify%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%disney%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%twitch%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%tinder%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%tiktok%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%bigo%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%bilibili%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%chatgpt%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%discord%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%hakuna%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%imo%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%crunchyroll%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%youtube%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%hulu%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%vision plus%'
+          THEN 'streaming'
+        WHEN LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%astropay%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%binance%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%airalo%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%visa%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%mastercard%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%paysafe%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%rewarble%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%a-cash%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%ozon%'
+          THEN 'prepaid'
+        WHEN LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%apple%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%google play%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%amazon%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%walmart%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%airbnb%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%sephora%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%microsoft windows%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%adobe%'
+          OR LOWER(COALESCE(p.brand, '') || ' ' || p.nombre) LIKE '%uber%'
+          THEN 'stores'
+        ELSE 'gaming'
+      END
+    `;
+
+    const conditions: string[] = ['p.activo = 1'];
+    const params: Array<string | number> = [];
+
+    if (redeemableOnly) {
+      conditions.push('p.redemption_coins IS NOT NULL AND p.redemption_coins > 0');
+    }
+
+    if (cardType !== 'all') {
+      conditions.push(`COALESCE(p.product_type, 'game_topup') = 'gift_card'`);
+      conditions.push(`(${giftCardCategorySql}) = ?`);
+      params.push(cardType);
+    } else if (type === 'gift_card') {
+      conditions.push(`COALESCE(p.product_type, 'game_topup') = 'gift_card'`);
+    } else if (type === 'game_topup') {
+      conditions.push(`COALESCE(p.product_type, 'game_topup') != 'gift_card'`);
+    }
+
+    if (brand && brand !== 'Todas') {
+      conditions.push(`LOWER(COALESCE(p.brand, 'Free Fire')) = LOWER(?)`);
+      params.push(brand);
+    }
+
+    if (region && region !== 'Todas') {
+      conditions.push(`LOWER(p.region) = LOWER(?)`);
+      params.push(region);
+    }
+
+    if (q) {
+      const likeTerm = `%${q.toLowerCase()}%`;
+      conditions.push(
+        `(LOWER(p.nombre) LIKE ? OR LOWER(COALESCE(p.brand, '')) LIKE ? OR LOWER(p.sku_proveedor) LIKE ? OR LOWER(p.region) LIKE ?)`
+      );
+      params.push(likeTerm, likeTerm, likeTerm, likeTerm);
+    }
+
+    const whereSql = conditions.join(' AND ');
+
+    const total = (
+      db.prepare(`SELECT COUNT(*) as cnt FROM products p WHERE ${whereSql}`).get(...params) as {
+        cnt: number;
+      }
+    ).cnt;
+
+    let orderSql = '';
+    switch (sort) {
+      case 'popular':
+        orderSql = `
+          ORDER BY
+            COALESCE(pop.sales_count, 0) DESC,
+            CASE
+              WHEN p.id LIKE 'ff-%' THEN 0
+              WHEN LOWER(COALESCE(p.brand, '')) IN ('free fire', 'roblox', 'steam', 'playstation', 'mobile legends', 'google play', 'apple', 'xbox', 'valorant', 'netflix', 'amazon', 'spotify') THEN 1
+              WHEN LOWER(COALESCE(p.brand, '')) IN ('pubg mobile', 'brawl stars', 'genshin impact', 'call of duty', 'fortnite', 'nintendo', 'league of legends', 'razer gold') THEN 2
+              ELSE 3
+            END ASC,
+            CASE
+              WHEN LOWER(p.region) IN ('colombia', 'latam', 'global') THEN 0
+              ELSE 1
+            END ASC,
+            p.precio_venta_cop ASC,
+            p.nombre ASC
+        `;
+        break;
+      case 'price_asc':
+        orderSql = `ORDER BY p.precio_venta_cop ASC, p.nombre ASC`;
+        break;
+      case 'price_desc':
+        orderSql = `ORDER BY p.precio_venta_cop DESC, p.nombre ASC`;
+        break;
+      case 'name_asc':
+        orderSql = `ORDER BY p.nombre ASC, p.precio_venta_cop ASC`;
+        break;
+      case 'recommended':
+      default:
+        orderSql = `
+          ORDER BY
+            CASE
+              WHEN p.id LIKE 'ff-%' THEN 0
+              WHEN p.id LIKE 'c1-%' THEN 1
+              WHEN LOWER(COALESCE(p.brand, '')) = 'free fire' THEN 2
+              WHEN LOWER(p.region) IN ('colombia', 'latam') THEN 3
+              ELSE 4
+            END ASC,
+            COALESCE(pop.sales_count, 0) DESC,
+            p.precio_venta_cop ASC,
+            p.nombre ASC
+        `;
+        break;
+    }
+
+    const baseSelectSql = `
+      SELECT p.id, p.nombre, p.diamantes, p.region, p.precio_venta_cop, p.activo, p.redemption_coins, p.image_key,
+             p.provider_name, p.product_type, p.requires_target, p.brand, p.target_fields, p.updated_at,
+             COALESCE(pop.sales_count, 0) AS sales_count,
+             CASE WHEN COALESCE(p.product_type, 'game_topup') = 'gift_card' THEN (${giftCardCategorySql}) ELSE NULL END AS card_category
+      FROM products p
+      LEFT JOIN (
+        SELECT product_id, COUNT(*) AS sales_count
+        FROM orders
+        WHERE estado IN ('completed', 'delivering', 'paid')
+        GROUP BY product_id
+      ) pop ON pop.product_id = p.id
+      WHERE ${whereSql}
+      ${orderSql}
+    `;
+
+    const querySql = redeemableOnly ? baseSelectSql : `${baseSelectSql} LIMIT ? OFFSET ?`;
+
+    const rows = (
+      redeemableOnly
+        ? db.prepare(querySql).all(...params)
+        : db.prepare(querySql).all(...params, limit, offset)
+    ) as Array<{
       id: string;
       nombre: string;
       diamantes: number;
@@ -131,25 +650,130 @@ async function bootstrap() {
       activo: number;
       redemption_coins: number | null;
       image_key: string;
+      provider_name: string;
+      product_type: string;
+      requires_target: number;
+      brand: string;
+      target_fields: string | null;
+      sales_count: number;
+      card_category: string | null;
       updated_at: string;
     }>;
 
-    const filtered =
-      region && region !== 'Todas'
-        ? rows.filter((p) => p.region.toLowerCase() === region.toLowerCase())
-        : rows;
+    const products = rows.map((row) => {
+      let parsedFields: string[] = [];
+      if (row.target_fields) {
+        try {
+          const parsed = JSON.parse(row.target_fields);
+          if (Array.isArray(parsed)) {
+            parsedFields = parsed.filter((f): f is string => typeof f === 'string' && f.trim().length > 0);
+          }
+        } catch {
+          parsedFields = [];
+        }
+      }
+      return {
+        ...row,
+        target_fields: parsedFields,
+      };
+    });
+
+    const countsRow = db
+      .prepare(
+        `SELECT
+           COUNT(*) as all_cnt,
+           SUM(CASE WHEN COALESCE(product_type, 'game_topup') = 'gift_card' THEN 1 ELSE 0 END) as gift_cnt,
+           SUM(CASE WHEN COALESCE(product_type, 'game_topup') != 'gift_card' THEN 1 ELSE 0 END) as game_cnt
+         FROM products WHERE activo = 1`
+      )
+      .get() as { all_cnt: number; gift_cnt: number | null; game_cnt: number | null };
+
+    const cardTypeRows = db
+      .prepare(
+        `SELECT (${giftCardCategorySql}) as category, COUNT(*) as count
+         FROM products p
+         WHERE p.activo = 1 AND COALESCE(p.product_type, 'game_topup') = 'gift_card'
+         GROUP BY category`
+      )
+      .all() as Array<{ category: string; count: number }>;
+
+    const cardTypes = {
+      all: countsRow.gift_cnt || 0,
+      gaming: 0,
+      stores: 0,
+      streaming: 0,
+      prepaid: 0,
+    };
+    for (const r of cardTypeRows) {
+      if (r.category === 'gaming' || r.category === 'stores' || r.category === 'streaming' || r.category === 'prepaid') {
+        cardTypes[r.category] = r.count;
+      }
+    }
+
+    const facetScopeConditions: string[] = ['p.activo = 1'];
+    const facetScopeParams: Array<string | number> = [];
+    if (cardType !== 'all') {
+      facetScopeConditions.push(`COALESCE(p.product_type, 'game_topup') = 'gift_card'`);
+      facetScopeConditions.push(`(${giftCardCategorySql}) = ?`);
+      facetScopeParams.push(cardType);
+    } else if (type === 'gift_card') {
+      facetScopeConditions.push(`COALESCE(p.product_type, 'game_topup') = 'gift_card'`);
+    } else if (type === 'game_topup') {
+      facetScopeConditions.push(`COALESCE(p.product_type, 'game_topup') != 'gift_card'`);
+    }
+    const facetScopeWhere = facetScopeConditions.join(' AND ');
+
+    const brandRows = db
+      .prepare(
+        `SELECT COALESCE(NULLIF(p.brand, ''), 'Otros') as brand,
+                COALESCE(p.product_type, 'game_topup') as product_type,
+                COUNT(*) as count
+         FROM products p
+         WHERE ${facetScopeWhere}
+         GROUP BY COALESCE(NULLIF(p.brand, ''), 'Otros'), COALESCE(p.product_type, 'game_topup')
+         ORDER BY CASE WHEN LOWER(COALESCE(p.brand, '')) = 'free fire' THEN 0 ELSE 1 END ASC, count DESC, brand ASC`
+      )
+      .all(...facetScopeParams) as Array<{ brand: string; product_type: string; count: number }>;
+
+    const regionRows = db
+      .prepare(
+        `SELECT p.region, COUNT(*) as count
+         FROM products p
+         WHERE ${facetScopeWhere}
+         GROUP BY p.region
+         ORDER BY CASE WHEN LOWER(p.region) = 'colombia' THEN 0 WHEN LOWER(p.region) = 'latam' THEN 1 WHEN LOWER(p.region) = 'global' THEN 2 WHEN LOWER(p.region) = 'usa' THEN 3 WHEN LOWER(p.region) = 'europa' THEN 4 ELSE 5 END ASC, count DESC, p.region ASC
+         LIMIT 20`
+      )
+      .all(...facetScopeParams) as Array<{ region: string; count: number }>;
 
     const brebSetting = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
       | { value: string }
       | undefined;
 
+    const autoCfg = getAutoApproveSettings();
+
     res.json({
-      products: filtered,
+      products,
+      total,
+      limit,
+      offset,
+      sort,
+      facets: {
+        counts: {
+          all: countsRow.all_cnt || 0,
+          game_topup: countsRow.game_cnt || 0,
+          gift_card: countsRow.gift_cnt || 0,
+        },
+        cardTypes,
+        brands: brandRows,
+        regions: regionRows,
+      },
       config: {
         paymentGateway: 'breb',
         brebKey: brebSetting?.value || '@CSO881',
         currency: 'COP',
-        testMode: process.env.RECARGAZO_TEST_MODE !== 'false',
+        autoDeliveryEnabled: autoCfg.enabled,
+        testMode: process.env.CENTRALONE_TEST_MODE === 'true',
       },
     });
   });
@@ -191,10 +815,98 @@ async function bootstrap() {
     res.json({ deliveries: masked });
   });
 
-  // 2. Validación de jugador Free Fire en vivo vía lib/recargazo.ts
-  app.post('/api/recargazo/validate-player', async (req, res) => {
+  // Ranking público en vivo de recargas dentro del juego (actualizado automáticamente con cada entrega)
+  app.get('/api/rankings/top-recharges', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT o.player_id,
+                MAX(o.nick_verificado) as nick,
+                COUNT(*) as total_recargas,
+                COALESCE(SUM(p.diamantes), 0) as total_diamantes,
+                MAX(o.updated_at) as ultima_recarga
+         FROM orders o
+         JOIN products p ON p.id = o.product_id
+         WHERE o.estado = 'completed'
+           AND COALESCE(p.requires_target, 1) = 1
+           AND LOWER(COALESCE(p.brand, 'Free Fire')) = 'free fire'
+           AND o.player_id GLOB '[0-9]*'
+         GROUP BY o.player_id
+         ORDER BY total_diamantes DESC, total_recargas DESC, ultima_recarga DESC
+         LIMIT 10`
+      )
+      .all() as Array<{
+      player_id: string;
+      nick: string;
+      total_recargas: number;
+      total_diamantes: number;
+      ultima_recarga: string;
+    }>;
+
+    const totals = db
+      .prepare(
+        `SELECT COUNT(*) as total_orders,
+                COALESCE(SUM(p.diamantes), 0) as total_diamonds,
+                COUNT(DISTINCT o.player_id) as unique_players
+         FROM orders o
+         JOIN products p ON p.id = o.product_id
+         WHERE o.estado = 'completed'
+           AND COALESCE(p.requires_target, 1) = 1
+           AND LOWER(COALESCE(p.brand, 'Free Fire')) = 'free fire'`
+      )
+      .get() as { total_orders: number; total_diamonds: number; unique_players: number };
+
+    const ranking = rows.map((r, idx) => ({
+      rank: idx + 1,
+      nick: r.nick,
+      playerIdMasked:
+        r.player_id.length > 6
+          ? `${r.player_id.slice(0, 3)}***${r.player_id.slice(-3)}`
+          : `${r.player_id.slice(0, 2)}***`,
+      totalRecargas: r.total_recargas,
+      totalDiamantes: r.total_diamantes,
+      ultimaRecarga: r.ultima_recarga,
+    }));
+
+    res.json({
+      ranking,
+      stats: {
+        totalOrders: totals.total_orders || 0,
+        totalDiamonds: totals.total_diamonds || 0,
+        uniquePlayers: totals.unique_players || 0,
+      },
+      updatedAt: new Date().toISOString(),
+    });
+  });
+
+  // Chatbot de ayuda IA (Gemini server-side)
+  app.post('/api/support/chat', async (req, res) => {
     const ip = getClientIp(req);
-    if (!checkRateLimit(`validate:${ip}`, 20, 60_000)) {
+    if (!checkRateLimit(`chat:${ip}`, 18, 60_000)) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Has enviado muchas consultas seguidas. Espera un minuto antes de continuar.',
+      });
+    }
+    const message = String(req.body?.message || '');
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const history: ChatHistoryTurn[] = rawHistory
+      .filter(
+        (h: unknown): h is ChatHistoryTurn =>
+          Boolean(h) &&
+          typeof h === 'object' &&
+          ((h as ChatHistoryTurn).role === 'user' || (h as ChatHistoryTurn).role === 'model') &&
+          typeof (h as ChatHistoryTurn).text === 'string'
+      )
+      .slice(-10);
+
+    const result = await askSupportBot({ message, history });
+    return res.status(result.status).json(result);
+  });
+
+  // 2. Validación de ID de jugador Free Fire para entrega directa vía Central One Global
+  app.post('/api/players/validate', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`validate:${ip}`, 30, 60_000)) {
       return res.status(429).json({
         ok: false,
         error: 'Demasiadas consultas de ID. Espera un minuto antes de intentar de nuevo.',
@@ -202,8 +914,6 @@ async function bootstrap() {
     }
 
     const playerId = String(req.body?.playerId || '').replace(/\D+/g, '').trim();
-    const productId = String(req.body?.productId || RECARGAZO_FREE_FIRE_PRODUCT_ID).trim();
-
     if (!/^\d{5,16}$/.test(playerId)) {
       return res.status(400).json({
         ok: false,
@@ -211,51 +921,44 @@ async function bootstrap() {
       });
     }
 
-    if (!isRecargazoConfigured()) {
-      return res.status(503).json({
-        ok: false,
-        configured: false,
-        error:
-          'Falta configurar RECARGAZO_API_KEY en Settings → Secrets del servidor para validar nicks en tiempo real.',
-      });
-    }
-
-    let result = await recargazoGetPlayerDetailed(playerId, productId);
-    if (
-      (!result.ok || result.data?.status !== 'valid') &&
-      productId !== RECARGAZO_FREE_FIRE_2_PRODUCT_ID
-    ) {
-      const fallback = await recargazoGetPlayerDetailed(playerId, RECARGAZO_FREE_FIRE_2_PRODUCT_ID);
-      if (fallback.ok && fallback.data?.status === 'valid') {
-        result = fallback;
+    let knownNick: string | null = null;
+    try {
+      const acctRow = db
+        .prepare(
+          `SELECT favorite_nick, display_name FROM user_accounts
+           WHERE (player_id = ? OR favorite_player_id = ?) LIMIT 1`
+        )
+        .get(playerId, playerId) as { favorite_nick: string; display_name: string } | undefined;
+      if (acctRow?.favorite_nick && !acctRow.favorite_nick.startsWith('Jugador ')) {
+        knownNick = acctRow.favorite_nick;
+      } else if (acctRow?.display_name && !acctRow.display_name.startsWith('Jugador ')) {
+        knownNick = acctRow.display_name;
       }
+
+      if (!knownNick) {
+        const orderRow = db
+          .prepare(
+            `SELECT nick_verificado FROM orders
+             WHERE player_id = ? AND nick_verificado != '' AND nick_verificado NOT LIKE 'Jugador #%'
+             ORDER BY updated_at DESC LIMIT 1`
+          )
+          .get(playerId) as { nick_verificado: string } | undefined;
+        if (orderRow?.nick_verificado) {
+          knownNick = orderRow.nick_verificado;
+        }
+      }
+    } catch {
+      knownNick = null;
     }
 
-    if (!result.ok || !result.data) {
-      return res.status(502).json({
-        ok: false,
-        error:
-          result.error?.message ||
-          'No se pudo consultar el servidor de verificación en este momento.',
-      });
-    }
-
-    if (result.data.status !== 'valid' || !result.data.player_name) {
-      return res.status(200).json({
-        ok: true,
-        valid: false,
-        playerId,
-        playerName: null,
-        error: 'ID no encontrado en la región LATAM/Colombia. Verifica tu ID dentro del juego.',
-      });
-    }
-
-    res.json({
+    return res.json({
       ok: true,
       valid: true,
-      playerId: result.data.player_id,
-      playerName: result.data.player_name,
-      region: result.data.region || 'LATAM',
+      playerId,
+      playerName: knownNick || `Jugador #${playerId.slice(-4)}`,
+      nickLookupMode: knownNick ? 'verified' : 'manual',
+      region: 'LATAM',
+      provider: 'centralone',
     });
   });
 
@@ -267,40 +970,17 @@ async function bootstrap() {
       productId,
       playerId,
       nickVerificado,
+      targetPayload,
       metodoPago,
       applyDiscount,
     } = req.body || {};
 
-    const cleanPlayerId = String(playerId || '').trim();
-    const cleanNick = String(nickVerificado || '').trim();
     const method = String(metodoPago || 'breb_manual');
-
-    if (!productId || !/^\d{5,16}$/.test(cleanPlayerId) || cleanNick.length < 1) {
-      return res.status(400).json({ error: 'Verifica tu ID de jugador antes de crear el pedido.' });
-    }
     if (method !== 'breb_manual') {
       return res.status(400).json({ error: 'Solo está habilitado el método de pago por Bre-B.' });
     }
-    const email: string | null = null;
-    const whatsapp: string | null = null;
-
-    // Regla antifraude: máximo 3 pedidos por hora por player_id y por IP
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-    const byPlayer = (
-      db
-        .prepare(`SELECT COUNT(*) as cnt FROM orders WHERE player_id = ? AND created_at >= ?`)
-        .get(cleanPlayerId, oneHourAgo) as { cnt: number }
-    ).cnt;
-    const byIp = (
-      db
-        .prepare(`SELECT COUNT(*) as cnt FROM orders WHERE client_ip = ? AND created_at >= ?`)
-        .get(ip, oneHourAgo) as { cnt: number }
-    ).cnt;
-
-    if (byPlayer >= 3 || byIp >= 3) {
-      return res.status(429).json({
-        error: 'Límite antifraude alcanzado: máximo 3 pedidos por hora por ID de jugador o red.',
-      });
+    if (!productId) {
+      return res.status(400).json({ error: 'Selecciona un paquete o tarjeta de regalo válida.' });
     }
 
     const product = db.prepare(`SELECT * FROM products WHERE id = ? AND activo = 1`).get(productId) as
@@ -310,20 +990,111 @@ async function bootstrap() {
       return res.status(404).json({ error: 'Paquete no disponible o inactivo.' });
     }
 
-    // En pagos Bre-B la orden queda en pending_verification y el saldo de Recargazo se valida al aprobar y despachar.
+    const requiresTarget = (product.requires_target ?? 1) === 1;
+    const isFreeFire = (product.brand || 'Free Fire').toLowerCase() === 'free fire';
+    let cleanPlayerId = String(playerId || '').trim();
+    let cleanNick = String(nickVerificado || '').trim().slice(0, 64);
+    let serializedTargetPayload: string | null = null;
 
-    // Descuento disponible de ruleta (si aplica)
-    let discountPct = 0;
+    if (requiresTarget && isFreeFire) {
+      cleanPlayerId = cleanPlayerId.replace(/\D+/g, '').trim();
+      if (!/^\d{5,16}$/.test(cleanPlayerId) || cleanNick.length < 1) {
+        return res.status(400).json({ error: 'Verifica tu ID de jugador antes de crear el pedido.' });
+      }
+      serializedTargetPayload = JSON.stringify({ player_id: cleanPlayerId });
+    } else if (requiresTarget) {
+      let requiredFields: string[] = [];
+      if (product.target_fields) {
+        try {
+          const parsed = JSON.parse(product.target_fields);
+          if (Array.isArray(parsed)) {
+            requiredFields = parsed.filter((f): f is string => typeof f === 'string' && f.trim().length > 0);
+          }
+        } catch {
+          requiredFields = [];
+        }
+      }
+      if (requiredFields.length === 0) {
+        requiredFields = ['player_id'];
+      }
+
+      const cleanPayloadObj: Record<string, string> = {};
+      if (targetPayload && typeof targetPayload === 'object' && !Array.isArray(targetPayload)) {
+        for (const [k, v] of Object.entries(targetPayload as Record<string, unknown>)) {
+          const key = String(k || '').trim().slice(0, 48);
+          const val = String(v ?? '').trim().slice(0, 80);
+          if (key && val) {
+            cleanPayloadObj[key] = val;
+          }
+        }
+      }
+      if (Object.keys(cleanPayloadObj).length === 0 && cleanPlayerId) {
+        cleanPayloadObj[requiredFields[0]] = cleanPlayerId.slice(0, 80);
+      }
+
+      const missingField = requiredFields.find((f) => !cleanPayloadObj[f] || cleanPayloadObj[f].length < 1);
+      if (missingField) {
+        return res.status(400).json({
+          error: `Completa el campo requerido (${missingField}) de tu cuenta en ${product.brand || 'el juego'}.`,
+        });
+      }
+
+      cleanPlayerId =
+        cleanPayloadObj.player_id ||
+        cleanPayloadObj.user_id ||
+        Object.values(cleanPayloadObj)[0] ||
+        cleanPlayerId.slice(0, 64);
+      cleanNick = cleanNick || `${product.brand || 'Jugador'} (${cleanPlayerId.slice(0, 24)})`;
+      serializedTargetPayload = JSON.stringify(cleanPayloadObj);
+    } else {
+      cleanNick = cleanNick || 'Comprador Digital';
+      const normalizedTarget = cleanPlayerId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+      cleanPlayerId = normalizedTarget || 'GIFTCARD';
+    }
+
+    const email: string | null = null;
+    const whatsapp: string | null = null;
+
+    // Regla antifraude: máximo 3 pedidos por hora por IP (y por player_id si requiere ID)
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const byPlayer = requiresTarget
+      ? (
+          db
+            .prepare(`SELECT COUNT(*) as cnt FROM orders WHERE player_id = ? AND created_at >= ?`)
+            .get(cleanPlayerId, oneHourAgo) as { cnt: number }
+        ).cnt
+      : (
+          db
+            .prepare(`SELECT COUNT(*) as cnt FROM orders WHERE user_id = ? AND created_at >= ?`)
+            .get(userId, oneHourAgo) as { cnt: number }
+        ).cnt;
+    const byIp = (
+      db
+        .prepare(`SELECT COUNT(*) as cnt FROM orders WHERE client_ip = ? AND created_at >= ?`)
+        .get(ip, oneHourAgo) as { cnt: number }
+    ).cnt;
+
+    if (byPlayer >= 5 || byIp >= 5) {
+      return res.status(429).json({
+        error: 'Límite antifraude alcanzado: máximo 5 pedidos por hora por cuenta o red.',
+      });
+    }
+
+    // Descuento VIP automático + descuento disponible de ruleta (tope 12% combinado)
+    const vipStats = getUserVipStats(userId);
+    const vipDiscountPct = vipStats.currentTier.purchaseDiscountPct || 0;
+    let rouletteDiscountPct = 0;
     let discountRowId: string | null = null;
     if (applyDiscount) {
       const disc = db
         .prepare(`SELECT id, pct FROM user_discounts WHERE user_id = ? AND used = 0 ORDER BY created_at DESC LIMIT 1`)
         .get(userId) as { id: string; pct: number } | undefined;
       if (disc) {
-        discountPct = disc.pct;
+        rouletteDiscountPct = disc.pct;
         discountRowId = disc.id;
       }
     }
+    const discountPct = Math.min(12, vipDiscountPct + rouletteDiscountPct);
 
     const finalMontoCop =
       discountPct > 0
@@ -339,8 +1110,8 @@ async function bootstrap() {
       `INSERT INTO orders (
         id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop,
         metodo_pago, origen, estado, customer_email, customer_whatsapp, client_ip,
-        discount_pct, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?)`
+        target_payload, discount_pct, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       orderId,
       orderRef,
@@ -354,6 +1125,7 @@ async function bootstrap() {
       email,
       whatsapp,
       ip,
+      serializedTargetPayload,
       discountPct,
       now,
       now
@@ -364,6 +1136,14 @@ async function bootstrap() {
     }
 
     const createdOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId) as unknown as OrderRow;
+
+    createAdminNotification({
+      tipo: 'new_order',
+      titulo: `Nuevo pedido Bre-B (${formatCopSimple(finalMontoCop)})`,
+      mensaje: `${cleanNick} (${cleanPlayerId}) solicitó ${product.nombre}.`,
+      orderRef,
+      montoCop: finalMontoCop,
+    });
 
     const qrDataUrl = await generateStaticBrebQr(finalMontoCop, orderRef);
     const brebKeyRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
@@ -382,21 +1162,56 @@ async function bootstrap() {
     });
   });
 
+  // Consultar historial de recargas recientes por ID de Free Fire (vista rápida pública segura)
+  app.get('/api/orders/by-player/:playerId', (req, res) => {
+    const cleanPlayerId = String(req.params.playerId || '').replace(/\D+/g, '').trim();
+    if (!/^\d{5,16}$/.test(cleanPlayerId)) {
+      return res.status(400).json({ error: 'Ingresa un ID numérico de Free Fire válido (5 a 16 dígitos).' });
+    }
+    const rows = db
+      .prepare(
+        `SELECT o.order_ref, o.player_id, o.nick_verificado, o.product_id, o.monto_cop, o.metodo_pago,
+                o.origen, o.estado, o.provider_order_id, o.discount_pct, o.created_at, o.updated_at,
+                p.nombre as product_name, p.diamantes, p.region
+         FROM orders o
+         JOIN products p ON p.id = o.product_id
+         WHERE o.player_id = ?
+         ORDER BY o.created_at DESC
+         LIMIT 25`
+      )
+      .all(cleanPlayerId);
+    res.json({ playerId: cleanPlayerId, orders: rows });
+  });
+
   // Consultar órdenes del usuario actual
   app.get('/api/orders/user/mine', (req, res) => {
     const userId = getOrCreateUserId(req);
     const rows = db
       .prepare(
         `SELECT o.order_ref, o.player_id, o.nick_verificado, o.monto_cop, o.metodo_pago, o.origen, o.estado,
-                o.provider_order_id, o.created_at, o.updated_at, p.nombre as product_name, p.diamantes, p.region
+                o.provider_order_id, o.delivered_codes, o.created_at, o.updated_at,
+                p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand
          FROM orders o
          JOIN products p ON p.id = o.product_id
          WHERE o.user_id = ?
          ORDER BY o.created_at DESC
          LIMIT 30`
       )
-      .all(userId);
-    res.json({ orders: rows });
+      .all(userId) as Array<Record<string, unknown>>;
+
+    const parsedRows = rows.map((r) => {
+      let codes: string[] | null = null;
+      if (typeof r.delivered_codes === 'string' && r.delivered_codes) {
+        try {
+          codes = JSON.parse(r.delivered_codes) as string[];
+        } catch {
+          codes = null;
+        }
+      }
+      return { ...r, delivered_codes: codes };
+    });
+
+    res.json({ orders: parsedRows });
   });
 
   // Consultar orden por order_ref (detalle público seguro para pantalla de resultado/transferencia)
@@ -405,18 +1220,34 @@ async function bootstrap() {
       .prepare(
         `SELECT o.order_ref, o.player_id, o.nick_verificado, o.product_id, o.monto_cop, o.metodo_pago,
                 o.origen, o.estado, o.payment_id, o.comprobante_url, o.fallback_doc_or_phone,
-                o.provider_order_id, o.discount_pct, o.created_at, o.updated_at,
-                p.nombre as product_name, p.diamantes, p.region
+                o.provider_order_id, o.delivered_codes, o.discount_pct, o.created_at, o.updated_at,
+                p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand, p.requires_target
          FROM orders o
          JOIN products p ON p.id = o.product_id
          WHERE o.order_ref = ?`
       )
       .get(req.params.orderRef) as
-      | (OrderRow & { product_name: string; diamantes: number; region: string })
+      | (OrderRow & {
+          product_name: string;
+          diamantes: number;
+          region: string;
+          product_type?: string;
+          brand?: string;
+          requires_target?: number;
+        })
       | undefined;
 
     if (!order) {
       return res.status(404).json({ error: 'Orden no encontrada.' });
+    }
+
+    let parsedCodes: string[] | null = null;
+    if (typeof order.delivered_codes === 'string' && order.delivered_codes) {
+      try {
+        parsedCodes = JSON.parse(order.delivered_codes) as string[];
+      } catch {
+        parsedCodes = null;
+      }
     }
 
     let extra: Record<string, unknown> = {};
@@ -430,12 +1261,18 @@ async function bootstrap() {
       };
     }
 
-    res.json({ order, ...extra });
+    res.json({
+      order: {
+        ...order,
+        delivered_codes: parsedCodes,
+      },
+      ...extra,
+    });
   });
 
-  // 4. Modo B: Subida de comprobante (imagen o PDF <= 5 MB). NUNCA marca como pagada ni entrega aquí.
+  // 4. Modo B: Subida de comprobante Bre-B con validación real de archivo y auto-acreditación configurable
   app.post('/api/orders/:orderRef/proof', (req, res) => {
-    upload.single('comprobante')(req, res, (err) => {
+    upload.single('comprobante')(req, res, async (err) => {
       if (err) {
         return res.status(400).json({ error: err.message });
       }
@@ -444,13 +1281,38 @@ async function bootstrap() {
         | OrderRow
         | undefined;
       if (!order) {
+        safeUnlink(req.file?.path);
         return res.status(404).json({ error: 'Orden no encontrada.' });
       }
-      if (order.estado === 'completed') {
-        return res.status(400).json({ error: 'Esta orden ya fue completada.' });
+      if (order.estado === 'completed' || order.estado === 'delivering' || order.estado === 'paid') {
+        safeUnlink(req.file?.path);
+        return res.status(400).json({ error: 'Esta orden ya fue pagada o completada.' });
       }
       if (!req.file) {
         return res.status(400).json({ error: 'Debes adjuntar el comprobante en imagen o PDF (máx 5 MB).' });
+      }
+
+      if (!verifyUploadedFileMagicBytes(req.file.path, req.file.mimetype)) {
+        safeUnlink(req.file.path);
+        return res.status(400).json({
+          error: 'El archivo no corresponde a una imagen (JPG, PNG, WEBP) o PDF válido.',
+        });
+      }
+
+      const proofHash = computeFileSha256(req.file.path);
+      const duplicateProof = db
+        .prepare(`SELECT order_ref FROM orders WHERE proof_hash = ? AND id != ? LIMIT 1`)
+        .get(proofHash, order.id) as { order_ref: string } | undefined;
+
+      if (duplicateProof) {
+        safeUnlink(req.file.path);
+        recordAuditLog(order.user_id, 'duplicate_proof_rejected', 'orders', {
+          orderRef,
+          duplicateOf: duplicateProof.order_ref,
+        });
+        return res.status(400).json({
+          error: 'Este comprobante ya fue utilizado en otra orden. Adjunta el comprobante correspondiente a este pago.',
+        });
       }
 
       const fallbackDocOrPhone = String(req.body?.fallbackDocOrPhone || '').trim().slice(0, 40) || null;
@@ -458,8 +1320,8 @@ async function bootstrap() {
       const now = new Date().toISOString();
 
       db.prepare(
-        `UPDATE orders SET comprobante_url = ?, fallback_doc_or_phone = COALESCE(?, fallback_doc_or_phone), estado = 'pending_verification', updated_at = ? WHERE id = ?`
-      ).run(proofUrl, fallbackDocOrPhone, now, order.id);
+        `UPDATE orders SET comprobante_url = ?, proof_hash = ?, fallback_doc_or_phone = COALESCE(?, fallback_doc_or_phone), estado = 'pending_verification', updated_at = ? WHERE id = ?`
+      ).run(proofUrl, proofHash, fallbackDocOrPhone, now, order.id);
 
       recordAuditLog(order.user_id, 'proof_uploaded', 'orders', {
         orderRef,
@@ -468,8 +1330,54 @@ async function bootstrap() {
         fallbackDocOrPhone,
       });
 
+      const autoCfg = getAutoApproveSettings();
+      if (autoCfg.enabled && order.monto_cop <= autoCfg.maxCop) {
+        db.prepare(`UPDATE orders SET estado = 'paid', updated_at = ? WHERE id = ?`).run(
+          new Date().toISOString(),
+          order.id
+        );
+        recordAuditLog(order.user_id, 'auto_approve_breb_proof', 'orders', {
+          orderRef,
+          montoCop: order.monto_cop,
+          maxAutoCop: autoCfg.maxCop,
+        });
+
+        const delivery = await deliverOrderToProvider(orderRef, 'auto-delivery');
+        createAdminNotification({
+          tipo: delivery.ok ? 'auto_delivered' : 'proof_uploaded',
+          titulo: delivery.ok
+            ? `Auto-entrega completada (${formatCopSimple(order.monto_cop)})`
+            : `Auto-entrega requiere revisión (${orderRef})`,
+          mensaje: delivery.ok
+            ? `${order.nick_verificado} (${order.player_id}) recibió su pedido automáticamente tras subir comprobante.`
+            : `${order.nick_verificado} subió comprobante para ${orderRef}: ${delivery.error || 'revisar en panel'}.`,
+          orderRef,
+          montoCop: order.monto_cop,
+        });
+
+        return res.json({
+          ok: true,
+          autoApproved: true,
+          estado: delivery.estado,
+          providerOrderId: delivery.providerOrderId ?? null,
+          deliveredCodes: delivery.deliveredCodes ?? null,
+          message: delivery.ok
+            ? 'Comprobante verificado y acreditación completada automáticamente.'
+            : delivery.error || 'Comprobante recibido; orden enviada a revisión manual.',
+        });
+      }
+
+      createAdminNotification({
+        tipo: 'proof_uploaded',
+        titulo: `Comprobante Bre-B listo para aprobar`,
+        mensaje: `${order.nick_verificado} (${order.player_id}) subió comprobante para ${orderRef} (${formatCopSimple(order.monto_cop)}).`,
+        orderRef,
+        montoCop: order.monto_cop,
+      });
+
       res.json({
         ok: true,
+        autoApproved: false,
         estado: 'pending_verification',
         message: 'Comprobante recibido. Quedó en verificación manual por el equipo.',
       });
@@ -651,10 +1559,30 @@ async function bootstrap() {
       .prepare(`SELECT value FROM app_settings WHERE key = 'min_redeem_coins'`)
       .get() as { value: string } | undefined;
 
+    const vipOverview = getUserVipOverview(userId);
+
     res.json({
       userId,
       walletBalance: wallet.saldo,
       activeDiscountPct: discount?.pct || 0,
+      vipDiscountPct: vipOverview.currentTier.purchaseDiscountPct,
+      vipSummary: {
+        tierId: vipOverview.currentTier.id,
+        tierName: vipOverview.currentTier.name,
+        vipPoints: vipOverview.vipPoints,
+        totalDiamonds: vipOverview.stats.totalDiamonds,
+        vipRouletteUnlocked: vipOverview.vipRoulettes.unlocked,
+        accumulatedUnlocked: vipOverview.accumulatedRecharge.unlocked,
+        accumulatedClaimed: vipOverview.accumulatedRecharge.claimed,
+        purchaseDiscountPct: vipOverview.currentTier.purchaseDiscountPct,
+        redeemDiscountPct: vipOverview.currentTier.redeemDiscountPct,
+        purchaseCoinsMultiplier: vipOverview.currentTier.purchaseCoinsMultiplier,
+        activityBonusPct: vipOverview.currentTier.activityBonusPct,
+        claimableCount:
+          vipOverview.milestones.filter((m) => m.claimable).length +
+          (vipOverview.monthlyReward.eligible && !vipOverview.monthlyReward.claimed ? 1 : 0) +
+          (vipOverview.accumulatedRecharge.unlocked && !vipOverview.accumulatedRecharge.claimed ? 1 : 0),
+      },
       minRedeemCoins: Number(minRedeem?.value || 1500),
       budget,
       ledger,
@@ -673,10 +1601,80 @@ async function bootstrap() {
         : null,
       ranking: ranking.map((r, idx) => ({
         rank: idx + 1,
-        alias: r.user_id === userId ? 'Tú' : `Jugador #${r.user_id.slice(-4).toUpperCase()}`,
+        alias:
+          r.user_id === userId
+            ? 'Tú'
+            : r.user_id.startsWith('fb_')
+            ? `Cuenta #${r.user_id.slice(-4).toUpperCase()}`
+            : `Jugador #${r.user_id.slice(-4).toUpperCase()}`,
         fichas: r.fichas_ganadas,
       })),
     });
+  });
+
+  // 6b. Módulo de Fidelización y Niveles VIP
+  app.get('/api/vip/overview', (req, res) => {
+    const userId = getOrCreateUserId(req);
+    res.json(getUserVipOverview(userId));
+  });
+
+  app.post('/api/vip/claim-milestone', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`vip:${ip}`, 20, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos en un minuto.' });
+    }
+    const userId = getOrCreateUserId(req);
+    const tierId = String(req.body?.tierId || '') as VipTierId;
+    const result = claimVipMilestone(userId, tierId);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/vip/claim-monthly', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`vip:${ip}`, 15, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos en un minuto.' });
+    }
+    const userId = getOrCreateUserId(req);
+    const result = claimVipMonthlyReward(userId);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/vip/claim-accumulated', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`vip:${ip}`, 15, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos en un minuto.' });
+    }
+    const userId = getOrCreateUserId(req);
+    const playerId = req.body?.playerId ? String(req.body.playerId).trim() : undefined;
+    const result = await claimAccumulatedRechargeReward(userId, playerId);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/vip/roulette/spin', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`vip-roulette:${ip}`, 20, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos en un minuto.' });
+    }
+    const userId = getOrCreateUserId(req);
+    const rawWheel = String(req.body?.wheelType || 'weekly');
+    if (rawWheel !== 'weekly' && rawWheel !== 'elite') {
+      return res.status(400).json({ ok: false, error: 'Tipo de ruleta VIP no válido.' });
+    }
+    const playerId = req.body?.playerId ? String(req.body.playerId).trim() : undefined;
+    const result = await spinVipRoulette(userId, rawWheel as VipWheelType, playerId);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/vip/rewards/:rewardId/deliver', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`vip-deliver:${ip}`, 15, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos en un minuto.' });
+    }
+    const userId = getOrCreateUserId(req);
+    const rewardId = String(req.params.rewardId || '').trim();
+    const playerId = String(req.body?.playerId || '').trim();
+    const result = await deliverPendingDiamondReward(userId, rewardId, playerId);
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.post('/api/dynamics/roulette/spin', async (req, res) => {
@@ -937,7 +1935,7 @@ async function bootstrap() {
     res.json({ ok: true, message: 'Ticket gratuito registrado en el sorteo semanal.' });
   });
 
-  // Canje de Fichas -> orden real con origen "canje" hacia Recargazo
+  // Canje de Fichas -> orden real con origen "canje" hacia Central One Global
   app.post('/api/redeem', async (req, res) => {
     const userId = getOrCreateUserId(req);
     const { productId, playerId, nickVerificado } = req.body || {};
@@ -954,23 +1952,34 @@ async function bootstrap() {
       playerId: cleanPlayerId,
       nickVerificado: cleanNick,
     });
+    if (result.ok && result.orderRef) {
+      createAdminNotification({
+        tipo: 'redeem_order',
+        titulo: 'Canje de Fichas ejecutado',
+        mensaje: `${cleanNick} (ID ${cleanPlayerId}) canjeó Fichas (${result.estado || 'procesado'}).`,
+        orderRef: result.orderRef,
+        montoCop: 0,
+      });
+    }
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  // 7. Panel Admin protegido por rol
+  // 7. Panel Admin único protegido por rol
   app.get('/api/admin/auth-status', (_req, res) => {
-    res.json({ configured: isAdminConfigured() });
+    res.json(getAdminConfigStatus());
   });
 
   app.post('/api/admin/bootstrap', (req, res) => {
+    const username = String(req.body?.username || 'admin');
     const passcode = String(req.body?.passcode || '');
-    const result = claimAdminBootstrap(passcode);
+    const result = claimAdminBootstrap(passcode, username);
     if (!result.ok) {
       return res.status(400).json({ error: result.error });
     }
-    const token = signToken({ sub: 'admin-owner', role: 'admin' });
-    recordAuditLog('admin-owner', 'admin_bootstrap', 'admin_credentials', { claimed: true });
-    res.json({ ok: true, token });
+    const actor = result.adminUsername || 'admin-owner';
+    const token = signToken({ sub: actor, role: 'admin' });
+    recordAuditLog(actor, 'admin_bootstrap', 'admin_credentials', { claimed: true, username: actor });
+    res.json({ ok: true, token, adminUsername: actor });
   });
 
   app.post('/api/admin/login', (req, res) => {
@@ -978,12 +1987,86 @@ async function bootstrap() {
     if (!checkRateLimit(`admin-login:${ip}`, 10, 60_000)) {
       return res.status(429).json({ error: 'Demasiados intentos. Espera un minuto.' });
     }
+    const username = typeof req.body?.username === 'string' ? req.body.username : undefined;
     const passcode = String(req.body?.passcode || '');
-    if (!verifyAdminPasscode(passcode)) {
-      return res.status(401).json({ error: 'Contraseña de administrador incorrecta.' });
+    if (!verifyAdminPasscode(passcode, username)) {
+      return res.status(401).json({ error: 'Usuario o contraseña del administrador incorrectos.' });
     }
-    const token = signToken({ sub: 'admin-owner', role: 'admin' });
-    res.json({ ok: true, token });
+    const status = getAdminConfigStatus();
+    const actor = status.adminUsername || 'admin-owner';
+    const token = signToken({ sub: actor, role: 'admin' });
+    res.json({ ok: true, token, adminUsername: actor });
+  });
+
+  app.get('/api/admin/notifications', requireAdmin, (_req, res) => {
+    const notifications = db
+      .prepare(`SELECT * FROM admin_notifications ORDER BY created_at DESC LIMIT 40`)
+      .all();
+    const unreadCount = (
+      db.prepare(`SELECT COUNT(*) as cnt FROM admin_notifications WHERE leida = 0`).get() as { cnt: number }
+    ).cnt;
+    res.json({
+      notifications,
+      unreadCount,
+      config: getNotificationConfig(),
+    });
+  });
+
+  app.get('/api/admin/notifications/stream', requireAdmin, (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    registerNotificationSseClient(res);
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(`: ping\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+      }
+    }, 25000);
+    req.on('close', () => clearInterval(heartbeat));
+  });
+
+  app.post('/api/admin/notifications/read-all', requireAdmin, (_req, res) => {
+    db.prepare(`UPDATE admin_notifications SET leida = 1 WHERE leida = 0`).run();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/notifications/config', requireAdmin, async (req, res) => {
+    const actor = (req as AuthenticatedRequest).adminActor || 'admin';
+    const { telegramBotToken, telegramChatId, webhookUrl, sendTest } = req.body || {};
+    const now = new Date().toISOString();
+    const upsertSetting = db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    );
+
+    if (typeof telegramBotToken === 'string' && telegramBotToken.trim() && !telegramBotToken.includes('...')) {
+      upsertSetting.run('telegram_bot_token', telegramBotToken.trim(), now);
+    }
+    if (typeof telegramChatId === 'string') {
+      upsertSetting.run('telegram_chat_id', telegramChatId.trim(), now);
+    }
+    if (typeof webhookUrl === 'string') {
+      upsertSetting.run('notification_webhook_url', webhookUrl.trim(), now);
+    }
+
+    recordAuditLog(actor, 'update_notification_settings', 'app_settings', {
+      telegramUpdated: Boolean(telegramBotToken || telegramChatId),
+      webhookUpdated: typeof webhookUrl === 'string',
+    });
+
+    if (sendTest) {
+      await dispatchExternalNotification(
+        'Prueba de notificaciones BooyahDrop',
+        'Conexión de alertas en tiempo real verificada desde la consola del único administrador.',
+        null
+      );
+    }
+
+    res.json({ ok: true, config: getNotificationConfig() });
   });
 
   // Servir comprobantes de Modo B solo a administradores autenticados y con verificación estricta de ruta
@@ -996,9 +2079,48 @@ async function bootstrap() {
     res.sendFile(resolved);
   });
 
-  app.get('/api/admin/dashboard', requireAdmin, async (_req, res) => {
-    const balance = await recargazoGetBalance();
-    const products = db.prepare(`SELECT * FROM products ORDER BY precio_venta_cop ASC`).all();
+  app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
+    const productQ = typeof req.query.productQ === 'string' ? req.query.productQ.trim().toLowerCase() : '';
+    const centralOneBalance = await getCentralOneBalance();
+
+    const products = productQ
+      ? db
+          .prepare(
+            `SELECT * FROM products
+             WHERE LOWER(nombre) LIKE ? OR LOWER(COALESCE(brand, '')) LIKE ? OR LOWER(sku_proveedor) LIKE ?
+             ORDER BY activo DESC, precio_venta_cop ASC
+             LIMIT 200`
+          )
+          .all(`%${productQ}%`, `%${productQ}%`, `%${productQ}%`)
+      : db
+          .prepare(
+            `SELECT * FROM products
+             ORDER BY
+               CASE WHEN id LIKE 'ff-%' THEN 0 WHEN id LIKE 'c1-%' THEN 1 ELSE 2 END ASC,
+               activo DESC,
+               precio_venta_cop ASC
+             LIMIT 200`
+          )
+          .all();
+
+    const catalogStatsRow = db
+      .prepare(
+        `SELECT
+           COUNT(*) as total_all,
+           SUM(CASE WHEN activo = 1 THEN 1 ELSE 0 END) as total_active,
+           SUM(CASE WHEN activo = 1 AND COALESCE(product_type, 'game_topup') = 'gift_card' THEN 1 ELSE 0 END) as gift_cards,
+           SUM(CASE WHEN activo = 1 AND COALESCE(product_type, 'game_topup') != 'gift_card' THEN 1 ELSE 0 END) as games,
+           COUNT(DISTINCT CASE WHEN activo = 1 THEN COALESCE(NULLIF(brand, ''), 'Otros') END) as brands_count
+         FROM products`
+      )
+      .get() as {
+      total_all: number;
+      total_active: number | null;
+      gift_cards: number | null;
+      games: number | null;
+      brands_count: number | null;
+    };
+
     const orders = db
       .prepare(
         `SELECT o.*, p.nombre as product_name, p.costo_proveedor_cop
@@ -1025,14 +2147,34 @@ async function bootstrap() {
       value: string;
     }>;
     const settings: Record<string, string> = {};
-    for (const s of settingsRows) settings[s.key] = s.value;
+    const hiddenKeys = new Set(['centralone_api_key', 'telegram_bot_token']);
+    for (const s of settingsRows) {
+      if (!hiddenKeys.has(s.key)) {
+        settings[s.key] = s.value;
+      }
+    }
 
     const budget = getBudgetStatus();
+    const adminNotifications = db
+      .prepare(`SELECT * FROM admin_notifications ORDER BY created_at DESC LIMIT 30`)
+      .all();
+    const unreadNotifications = (
+      db.prepare(`SELECT COUNT(*) as cnt FROM admin_notifications WHERE leida = 0`).get() as { cnt: number }
+    ).cnt;
 
     res.json({
-      recargazoConfigured: isRecargazoConfigured(),
-      recargazoBalance: balance,
-      testMode: process.env.RECARGAZO_TEST_MODE !== 'false',
+      centralOneConfigured: isCentralOneConfigured(),
+      centralOneBalance,
+      centralOneMaskedKey: getCentralOneMaskedKey(),
+      testMode: process.env.CENTRALONE_TEST_MODE === 'true',
+      adminUsername: getAdminConfigStatus().adminUsername,
+      catalogStats: {
+        totalAll: catalogStatsRow.total_all || 0,
+        totalActive: catalogStatsRow.total_active || 0,
+        gamesCount: catalogStatsRow.games || 0,
+        giftCardsCount: catalogStatsRow.gift_cards || 0,
+        brandsCount: catalogStatsRow.brands_count || 0,
+      },
       products,
       orders,
       priceHistory,
@@ -1040,6 +2182,69 @@ async function bootstrap() {
       auditLog,
       settings,
       budget,
+      adminNotifications,
+      unreadNotifications,
+      notificationConfig: getNotificationConfig(),
+    });
+  });
+
+  app.post('/api/admin/providers/centralone', requireAdmin, async (req, res) => {
+    const actor = (req as AuthenticatedRequest).adminActor || 'admin';
+    const { apiKey, clearKey, syncCatalog } = req.body || {};
+    let message = 'Configuración de Central One Global actualizada.';
+    let syncSummary: { inserted?: number; updated?: number; gamesCount?: number; giftCardsCount?: number } | null = null;
+    let savedNewKey = false;
+
+    if (clearKey === true) {
+      saveCentralOneApiKey('');
+      recordAuditLog(actor, 'clear_centralone_key', 'app_settings', {});
+      message = 'Llave guardada de Central One Global eliminada.';
+    } else if (typeof apiKey === 'string' && apiKey.trim() && !apiKey.includes('...')) {
+      const cleanKey = apiKey.trim();
+      const testRes = await testCentralOneBalance(cleanKey);
+      if (!testRes.ok || !testRes.data) {
+        return res.status(400).json({
+          ok: false,
+          error:
+            testRes.error?.message ||
+            'Central One Global rechazó la llave de API proporcionada.',
+        });
+      }
+      saveCentralOneApiKey(cleanKey);
+      savedNewKey = true;
+      recordAuditLog(actor, 'save_centralone_key', 'app_settings', {
+        currency: testRes.data.currency,
+      });
+      message = `Conexión verificada con Central One Global (Saldo: ${testRes.data.availableBalanceRaw} ${testRes.data.currency}).`;
+    }
+
+    if (syncCatalog === true || (savedNewKey && syncCatalog !== false)) {
+      const syncRes = await syncCatalogFromCentralOne(actor);
+      if (!syncRes.ok) {
+        if (syncCatalog === true) {
+          return res.status(400).json({ ok: false, error: syncRes.message });
+        }
+      } else {
+        syncSummary = {
+          inserted: syncRes.inserted,
+          updated: syncRes.updated,
+          gamesCount: syncRes.gamesCount,
+          giftCardsCount: syncRes.giftCardsCount,
+        };
+        message = savedNewKey
+          ? `API verificada y catálogo importado: ${syncRes.gamesCount} juegos y ${syncRes.giftCardsCount} tarjetas de regalo activas.`
+          : syncRes.message;
+      }
+    }
+
+    const centralOneBalance = await getCentralOneBalance();
+    return res.json({
+      ok: true,
+      centralOneConfigured: isCentralOneConfigured(),
+      centralOneMaskedKey: getCentralOneMaskedKey(),
+      centralOneBalance,
+      syncSummary,
+      message,
     });
   });
 
@@ -1137,26 +2342,31 @@ async function bootstrap() {
 
   app.post('/api/admin/sync-catalog', requireAdmin, async (req, res) => {
     const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
-    const result = await syncCatalogFromRecargazo(actor);
+    const result = await syncCatalogFromCentralOne(actor);
     res.json(result);
   });
 
   app.post('/api/admin/settings', requireAdmin, (req, res) => {
     const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
-    const { paymentGateway, pausadoManual, topePctVentas, usdCopRate } = req.body || {};
+    const { paymentGateway, pausadoManual, topePctVentas, usdCopRate, autoApproveBreb, autoApproveMaxCop } = req.body || {};
     const now = new Date().toISOString();
 
+    const upsertSetting = db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    );
+
     if (paymentGateway && ['wompi', 'bold'].includes(paymentGateway)) {
-      db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at) VALUES ('payment_gateway', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-      ).run(paymentGateway, now);
+      upsertSetting.run('payment_gateway', paymentGateway, now);
     }
     if (usdCopRate && Number(usdCopRate) >= 2000) {
-      db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at) VALUES ('usd_cop_rate', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-      ).run(String(Math.round(Number(usdCopRate))), now);
+      upsertSetting.run('usd_cop_rate', String(Math.round(Number(usdCopRate))), now);
+    }
+    if (typeof autoApproveBreb === 'boolean') {
+      upsertSetting.run('auto_approve_breb', autoApproveBreb ? '1' : '0', now);
+    }
+    if (autoApproveMaxCop !== undefined && Number(autoApproveMaxCop) >= 1000) {
+      upsertSetting.run('auto_approve_max_cop', String(Math.round(Number(autoApproveMaxCop))), now);
     }
 
     const periodo = currentPeriodKey();
@@ -1174,7 +2384,7 @@ async function bootstrap() {
     }
 
     recordAuditLog(actor, 'update_settings', 'app_settings', req.body || {});
-    res.json({ ok: true, budget: getBudgetStatus() });
+    res.json({ ok: true, budget: getBudgetStatus(), autoApprove: getAutoApproveSettings() });
   });
 
   app.post('/api/admin/raffle/draw', requireAdmin, (req, res) => {
@@ -1212,9 +2422,23 @@ async function bootstrap() {
     res.json({ ok: true, winnerUserId: winner.user_id, ticketIndex: index });
   });
 
-  // Cron diario de sincronización de costos con Recargazo (cada 24 horas)
+  // Auto-importar catálogo completo de Central One Global al iniciar si la llave está configurada y aún faltan productos
+  if (isCentralOneConfigured()) {
+    const c1Count = (
+      db
+        .prepare(`SELECT COUNT(*) as cnt FROM products WHERE provider_name = 'centralone' AND activo = 1`)
+        .get() as { cnt: number }
+    ).cnt;
+    if (c1Count <= 20) {
+      void syncCatalogFromCentralOne('boot-auto-sync');
+    }
+  }
+
+  // Cron diario de sincronización de costos con Central One Global (cada 24 horas)
   setInterval(() => {
-    void syncCatalogFromRecargazo('cron-daily');
+    if (isCentralOneConfigured()) {
+      void syncCatalogFromCentralOne('cron-daily');
+    }
   }, 24 * 60 * 60 * 1000);
 
   // Integración Vite en desarrollo o archivos estáticos en producción

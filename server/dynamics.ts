@@ -7,9 +7,15 @@ import {
   incrementMissionProgress,
   updateMissionProgress,
 } from './orchestrator.ts';
+import { computeDiscountedRedeemCoins, getUserVipStats, resolveUserPlayerTarget } from './vip.ts';
 
 const DAILY_COIN_CAP_FROM_GAMES = 80;
 const MINIGAME_COOLDOWN_MINUTES = 30;
+
+function getEffectiveDailyGameCap(userId: string): number {
+  const tier = getUserVipStats(userId).currentTier;
+  return DAILY_COIN_CAP_FROM_GAMES + (tier.extraDailyGameCap || 0);
+}
 
 export interface BudgetStatus {
   periodo: string;
@@ -161,8 +167,10 @@ export async function spinDailyRoulette(userId: string, playerId?: string) {
   let prizeOrderRef: string | null = null;
 
   if (prize.type === 'coins') {
-    const remainingCap = Math.max(0, DAILY_COIN_CAP_FROM_GAMES - getDailyGameCoins(userId));
-    coinsAwarded = Math.min(prize.value, remainingCap);
+    const vipTier = getUserVipStats(userId).currentTier;
+    const boostedValue = Math.round(prize.value * (1 + vipTier.activityBonusPct / 100));
+    const remainingCap = Math.max(0, getEffectiveDailyGameCap(userId) - getDailyGameCoins(userId));
+    coinsAwarded = Math.min(boostedValue, remainingCap);
     if (coinsAwarded > 0) {
       appendCoinsLedger({
         userId,
@@ -175,17 +183,18 @@ export async function spinDailyRoulette(userId: string, playerId?: string) {
     db.prepare(
       `INSERT INTO user_discounts (id, user_id, pct, used, created_at) VALUES (?, ?, ?, 0, ?)`
     ).run(ulid(), userId, prize.value, now);
-  } else if (prize.type === 'diamonds' && playerId) {
+  } else if (prize.type === 'diamonds') {
+    const target = resolveUserPlayerTarget(userId, playerId);
     // Crea una orden real de canje si el usuario tiene ID de jugador
     const prod = db.prepare(`SELECT * FROM products WHERE id = 'ff-110-co'`).get() as
       | { id: string }
       | undefined;
-    if (prod) {
+    if (prod && target) {
       prizeOrderRef = `BD-ROU-${ulid()}`;
       db.prepare(
         `INSERT INTO orders (id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop, metodo_pago, origen, estado, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 0, 'fichas_canje', 'canje', 'paid', ?, ?)`
-      ).run(ulid(), prizeOrderRef, userId, playerId, 'Ganador Ruleta', prod.id, now, now);
+      ).run(ulid(), prizeOrderRef, userId, target.playerId, target.nick || 'Ganador Ruleta', prod.id, now, now);
       await deliverOrderToProvider(prizeOrderRef, 'roulette_prize');
     }
   }
@@ -524,8 +533,11 @@ export function resolveServerGameSession(
     }
   }
 
-  const remainingCap = Math.max(0, DAILY_COIN_CAP_FROM_GAMES - getDailyGameCoins(userId));
-  const finalCoins = Math.min(earned, remainingCap);
+  const vipTier = getUserVipStats(userId).currentTier;
+  const boostedEarned =
+    earned > 0 ? Math.round(earned * (1 + vipTier.activityBonusPct / 100)) : 0;
+  const remainingCap = Math.max(0, getEffectiveDailyGameCap(userId) - getDailyGameCoins(userId));
+  const finalCoins = Math.min(boostedEarned, remainingCap);
 
   db.prepare(`UPDATE game_sessions SET claimed = 1, premio = ? WHERE id = ?`).run(
     finalCoins,
@@ -576,10 +588,12 @@ export function claimDailyStreak(userId: string) {
     };
   }
 
+  const vipTier = getUserVipStats(userId).currentTier;
   const nextDays = row?.ultimo_dia === yesterday ? Math.min(7, row.dias_consecutivos + 1) : 1;
   const multipliers = [1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.5];
   const mult = multipliers[nextDays - 1] ?? 1;
-  const reward = Math.round(10 * mult);
+  const baseReward = Math.round(10 * mult);
+  const reward = Math.round(baseReward * (1 + vipTier.activityBonusPct / 100));
 
   db.prepare(
     `INSERT INTO streaks (user_id, dias_consecutivos, ultimo_dia) VALUES (?, ?, ?)
@@ -628,11 +642,17 @@ export function redeemCoinsForOrder(params: {
       return { ok: false, error: `El mínimo de canje es ${minRedeem} Fichas.` };
     }
 
+    const vipTier = getUserVipStats(params.userId).currentTier;
+    const finalRedeemCoins = computeDiscountedRedeemCoins(
+      product.redemption_coins,
+      vipTier.redeemDiscountPct
+    );
+
     const orderRef = `BD-CNJ-${ulid()}`;
     const ledger = appendCoinsLedger({
       userId: params.userId,
-      delta: -product.redemption_coins,
-      motivo: 'redeem_package',
+      delta: -finalRedeemCoins,
+      motivo: vipTier.redeemDiscountPct > 0 ? `redeem_package_vip_${vipTier.id}` : 'redeem_package',
       referenciaId: orderRef,
     });
 
@@ -648,14 +668,26 @@ export function redeemCoinsForOrder(params: {
     db.prepare(
       `INSERT INTO orders (
         id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop,
-        metodo_pago, origen, estado, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, 'fichas_canje', 'canje', 'paid', ?, ?)`
-    ).run(ulid(), orderRef, params.userId, params.playerId, params.nickVerificado, product.id, now, now);
+        metodo_pago, origen, estado, discount_pct, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 'fichas_canje', 'canje', 'paid', ?, ?, ?)`
+    ).run(
+      ulid(),
+      orderRef,
+      params.userId,
+      params.playerId,
+      params.nickVerificado,
+      product.id,
+      vipTier.redeemDiscountPct,
+      now,
+      now
+    );
 
     const delivery = await deliverOrderToProvider(orderRef, params.userId);
     recordAuditLog(params.userId, 'coins_redeem', 'orders', {
       orderRef,
-      coinsSpent: product.redemption_coins,
+      baseCoins: product.redemption_coins,
+      coinsSpent: finalRedeemCoins,
+      vipDiscountPct: vipTier.redeemDiscountPct,
       delivery,
     });
 

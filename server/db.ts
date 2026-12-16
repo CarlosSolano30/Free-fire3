@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ulid } from 'ulid';
+import { registerCentralOneKeyProvider } from '../lib/centralone.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'booyahdrop.db');
@@ -44,6 +45,55 @@ export function getDefaultMarginPct(): number {
   const envVal = Number(process.env.DEFAULT_MARGIN_PCT || 20);
   return row ? Number(row.value) || envVal : envVal;
 }
+
+export function getAutoApproveSettings(): { enabled: boolean; maxCop: number } {
+  const enabledRow = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'auto_approve_breb'`)
+    .get() as { value: string } | undefined;
+  const maxRow = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'auto_approve_max_cop'`)
+    .get() as { value: string } | undefined;
+  const enabled = enabledRow ? enabledRow.value !== '0' : true;
+  const parsedMax = Number(maxRow?.value || 250000);
+  const maxCop = Number.isFinite(parsedMax) && parsedMax >= 1000 ? parsedMax : 250000;
+  return { enabled, maxCop };
+}
+
+export function getCentralOneApiKey(): string | null {
+  const envKey = process.env.CENTRALONE_API_KEY?.trim();
+  if (envKey) return envKey;
+  try {
+    const row = db
+      .prepare(`SELECT value FROM app_settings WHERE key = 'centralone_api_key'`)
+      .get() as { value: string } | undefined;
+    const trimmed = row?.value?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getCentralOneMaskedKey(): string {
+  const key = getCentralOneApiKey();
+  if (!key) return '';
+  if (key.length <= 12) return `${key.slice(0, 4)}...`;
+  return `${key.slice(0, 8)}...${key.slice(-4)}`;
+}
+
+export function saveCentralOneApiKey(rawKey: string): void {
+  const trimmed = rawKey.trim();
+  const now = new Date().toISOString();
+  if (!trimmed) {
+    db.prepare(`DELETE FROM app_settings WHERE key = 'centralone_api_key'`).run();
+    return;
+  }
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('centralone_api_key', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  ).run(trimmed, now);
+}
+
+registerCentralOneKeyProvider(getCentralOneApiKey);
 
 export function initDatabase() {
   db.exec(`
@@ -238,6 +288,64 @@ export function initDatabase() {
       used INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS guest_migrations (
+      guest_user_id TEXT PRIMARY KEY,
+      target_user_id TEXT NOT NULL UNIQUE,
+      merged_fichas INTEGER NOT NULL DEFAULT 0,
+      merged_orders INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_accounts (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      favorite_player_id TEXT NOT NULL DEFAULT '',
+      favorite_nick TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_notifications (
+      id TEXT PRIMARY KEY,
+      tipo TEXT NOT NULL,
+      titulo TEXT NOT NULL,
+      mensaje TEXT NOT NULL,
+      order_ref TEXT,
+      monto_cop INTEGER NOT NULL DEFAULT 0,
+      leida INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS vip_claims (
+      user_id TEXT NOT NULL,
+      claim_key TEXT NOT NULL,
+      tier_id TEXT NOT NULL,
+      coins_awarded INTEGER NOT NULL DEFAULT 0,
+      tickets_awarded INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, claim_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS vip_diamond_rewards (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      source_ref TEXT NOT NULL UNIQUE,
+      diamonds INTEGER NOT NULL,
+      product_id TEXT NOT NULL,
+      player_id TEXT,
+      nick_verificado TEXT,
+      order_ref TEXT,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_vip_diamond_rewards_user ON vip_diamond_rewards(user_id, created_at DESC);
   `);
 
   const now = new Date().toISOString();
@@ -251,6 +359,8 @@ export function initDatabase() {
     ['dynamics_paused', '0'],
     ['coin_value_cop', '2'], // 1 Ficha ≈ 2 COP de presupuesto de premios
     ['min_redeem_coins', '1500'], // Mínimo de canje en Fichas (evita canje fácil con solo misiones)
+    ['auto_approve_breb', '1'], // Auto-acreditación inmediata tras subir comprobante Bre-B
+    ['auto_approve_max_cop', '250000'], // Tope por orden para acreditación automática sin espera
   ];
   const insertSetting = db.prepare(
     `INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`
@@ -269,6 +379,72 @@ export function initDatabase() {
     db.exec(`ALTER TABLE missions ADD COLUMN action_url TEXT;`);
   } catch {
     // Columna ya existente
+  }
+
+  try {
+    db.exec(`ALTER TABLE admin_credentials ADD COLUMN admin_username TEXT;`);
+  } catch {
+    // Columna ya existente
+  }
+
+  try {
+    db.exec(`ALTER TABLE user_accounts ADD COLUMN player_id TEXT;`);
+  } catch {
+    // Columna ya existente
+  }
+
+  try {
+    db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_user_accounts_player_id ON user_accounts(player_id) WHERE player_id IS NOT NULL AND player_id != '';`
+    );
+  } catch {
+    // Índice ya existente
+  }
+
+  for (const ddl of [
+    `ALTER TABLE products ADD COLUMN provider_name TEXT NOT NULL DEFAULT 'centralone';`,
+    `ALTER TABLE products ADD COLUMN product_type TEXT NOT NULL DEFAULT 'game_topup';`,
+    `ALTER TABLE products ADD COLUMN requires_target INTEGER NOT NULL DEFAULT 1;`,
+    `ALTER TABLE products ADD COLUMN brand TEXT NOT NULL DEFAULT 'Free Fire';`,
+    `ALTER TABLE products ADD COLUMN target_fields TEXT;`,
+    `ALTER TABLE products ADD COLUMN target_schema TEXT;`,
+    `ALTER TABLE orders ADD COLUMN delivered_codes TEXT;`,
+    `ALTER TABLE orders ADD COLUMN target_payload TEXT;`,
+    `ALTER TABLE orders ADD COLUMN proof_hash TEXT;`,
+  ]) {
+    try {
+      db.exec(ddl);
+    } catch {
+      // Columna ya existente
+    }
+  }
+
+  try {
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_products_active_type_brand ON products(activo, product_type, brand);
+      CREATE INDEX IF NOT EXISTS idx_products_region ON products(region);
+      CREATE INDEX IF NOT EXISTS idx_products_provider_pid ON products(provider_product_id);
+      CREATE INDEX IF NOT EXISTS idx_orders_proof_hash ON orders(proof_hash);
+    `);
+  } catch {
+    // Índices ya existentes
+  }
+
+  // Asegurar que productos de Free Fire con diamantes en su nombre tengan el conteo numérico en `diamantes`
+  const ffZeroRows = db
+    .prepare(
+      `SELECT id, nombre FROM products WHERE LOWER(COALESCE(brand, '')) = 'free fire' AND diamantes = 0`
+    )
+    .all() as Array<{ id: string; nombre: string }>;
+  const updateFfDiamonds = db.prepare(`UPDATE products SET diamantes = ? WHERE id = ?`);
+  for (const r of ffZeroRows) {
+    const match = r.nombre.match(/(\d[\d.,]*)\s*(?:diamonds?|diamantes?)/i);
+    if (match) {
+      const parsed = Number.parseInt(match[1].replace(/[.,]/g, ''), 10);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= 100000) {
+        updateFfDiamonds.run(parsed, r.id);
+      }
+    }
   }
 
   // Catálogo actualizado con los precios solicitados en COP y Membresía Semanal Lite
@@ -296,9 +472,9 @@ export function initDatabase() {
         nombre: 'Membresía Semanal Lite',
         diamantes: 100,
         region: 'Colombia',
-        usdt: 0.42,
-        sku: '70cfc30e-9e4f-48b5-b9bd-aa51ee751024',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 0.3623,
+        sku: 'C1-7ZDQKS93',
+        providerProductId: '47bba141-8980-47f7-b4bd-2e264c2d9930',
         redeemCoins: 1500,
         imageKey: 'booyah',
         targetCop: 2000,
@@ -308,9 +484,9 @@ export function initDatabase() {
         nombre: '110 Diamantes Free Fire',
         diamantes: 110,
         region: 'Colombia',
-        usdt: 0.75,
-        sku: '528241c6-90ab-426d-a197-2f7b4d60b39f',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 0.7088,
+        sku: 'C1-1VV8KDEM',
+        providerProductId: 'e7d8be5d-de17-4731-a3a0-9c6554c5ca78',
         redeemCoins: 2400,
         imageKey: 'diamonds',
         targetCop: 3000,
@@ -320,9 +496,9 @@ export function initDatabase() {
         nombre: 'Membresía Semanal',
         diamantes: 450,
         region: 'Colombia',
-        usdt: 1.63,
-        sku: '14950c00-c65b-4e5c-b48c-04e63864b504',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 1.5152,
+        sku: 'C1-P0EEEKPC',
+        providerProductId: 'e30be2a9-6490-4a21-a160-780aa679804c',
         redeemCoins: 4200,
         imageKey: 'booyah',
         targetCop: 5500,
@@ -332,9 +508,9 @@ export function initDatabase() {
         nombre: '341 Diamantes Free Fire',
         diamantes: 341,
         region: 'Colombia',
-        usdt: 2.24,
-        sku: 'c20dcd4c-7f79-4b2c-bdac-ab6e4a9094c6',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 2.134,
+        sku: 'C1-XRYZEHKP',
+        providerProductId: 'bb0a8212-916e-4c9a-ad22-170fa9732734',
         redeemCoins: 7000,
         imageKey: 'diamonds',
         targetCop: 9000,
@@ -344,9 +520,9 @@ export function initDatabase() {
         nombre: 'Pase Booyah',
         diamantes: 0,
         region: 'Colombia',
-        usdt: 2.1,
-        sku: '102e6646-d6f9-438e-a7ba-cfa2ae253dc0',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 2.3861,
+        sku: 'C1-C0X3WDE6',
+        providerProductId: '7eed3f72-b3fb-45e6-b8e5-9503e4aafcfa',
         redeemCoins: 5200,
         imageKey: 'booyah',
         targetCop: null,
@@ -356,9 +532,9 @@ export function initDatabase() {
         nombre: '572 Diamantes Free Fire',
         diamantes: 572,
         region: 'Colombia',
-        usdt: 3.65,
-        sku: 'da2cebe6-1c6e-4d5e-86d6-12c04aa2890a',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 3.5062,
+        sku: 'C1-VV2BJ3S8',
+        providerProductId: '0cbc02a5-2e65-41d3-899e-917abd1a2dd1',
         redeemCoins: 11000,
         imageKey: 'diamonds',
         targetCop: 14000,
@@ -368,9 +544,9 @@ export function initDatabase() {
         nombre: '1.166 Diamantes Free Fire',
         diamantes: 1166,
         region: 'Colombia',
-        usdt: 6.99,
-        sku: '044d65fb-5ad9-4814-94e0-ba18054fd52d',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 6.7081,
+        sku: 'C1-6K7C1XZG',
+        providerProductId: 'afad588d-54f9-4227-9c0b-9889a9135370',
         redeemCoins: 22000,
         imageKey: 'diamonds',
         targetCop: 30000,
@@ -380,9 +556,9 @@ export function initDatabase() {
         nombre: 'Membresía Mensual',
         diamantes: 2600,
         region: 'LATAM',
-        usdt: 7.35,
-        sku: '55369ee7-bccf-46e5-95ff-397c65ee8295',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 7.0709,
+        sku: 'C1-8W9JVE0Z',
+        providerProductId: '6f98867c-a84e-418e-ab54-83f1da1fdee2',
         redeemCoins: 24000,
         imageKey: 'booyah',
         targetCop: 32000,
@@ -392,9 +568,9 @@ export function initDatabase() {
         nombre: '2.398 Diamantes Free Fire',
         diamantes: 2398,
         region: 'LATAM',
-        usdt: 13.82,
-        sku: '1066f967-dd60-41c1-81f7-177ae9d61b61',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 13.2637,
+        sku: 'C1-1Y48D5A7',
+        providerProductId: '72b92180-b858-41fc-8e9d-bc402c16db80',
         redeemCoins: 44000,
         imageKey: 'diamonds',
         targetCop: 59000,
@@ -404,9 +580,9 @@ export function initDatabase() {
         nombre: '6.160 Diamantes Free Fire',
         diamantes: 6160,
         region: 'LATAM',
-        usdt: 35.2,
-        sku: 'acbb69b7-f172-4ac6-abef-57557fc1fda0',
-        providerProductId: '997dfcae-e36b-41c8-b57f-1449120e278c',
+        usdt: 33.7689,
+        sku: 'C1-NRND5B5N',
+        providerProductId: 'e839259e-79e5-474e-b6e8-0c83f876ac6a',
         redeemCoins: null,
         imageKey: 'diamonds',
         targetCop: 130000,
@@ -420,8 +596,9 @@ export function initDatabase() {
       INSERT INTO products (
         id, nombre, diamantes, region, costo_proveedor_usdt, costo_proveedor_cop,
         precio_venta_cop, margen_pct, activo, sku_proveedor, provider_product_id,
-        redemption_coins, image_key, custom_price_locked, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        redemption_coins, image_key, custom_price_locked, provider_name, product_type,
+        requires_target, brand, target_fields, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'centralone', 'game_topup', 1, 'Free Fire', '["player_id"]', ?)
       ON CONFLICT(id) DO UPDATE SET
         nombre = excluded.nombre,
         diamantes = excluded.diamantes,
@@ -436,6 +613,11 @@ export function initDatabase() {
         redemption_coins = excluded.redemption_coins,
         image_key = excluded.image_key,
         custom_price_locked = excluded.custom_price_locked,
+        provider_name = excluded.provider_name,
+        product_type = excluded.product_type,
+        requires_target = excluded.requires_target,
+        brand = excluded.brand,
+        target_fields = excluded.target_fields,
         updated_at = excluded.updated_at
     `);
 
@@ -468,6 +650,330 @@ export function initDatabase() {
     db.prepare(
       `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('catalog_v2_applied', '1', ?)`
     ).run(now);
+  }
+
+  // Migración v3: Tarjetas de Regalo y Pines Digitales vía Central One Global API
+  const catalogV3CentralOneApplied = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'catalog_v3_centralone_applied'`)
+    .get() as { value: string } | undefined;
+
+  if (!catalogV3CentralOneApplied) {
+    const giftCardCatalog: Array<{
+      id: string;
+      nombre: string;
+      diamantes: number;
+      region: string;
+      usdt: number;
+      sku: string;
+      providerProductId: string;
+      brand: string;
+      imageKey: string;
+    }> = [
+      {
+        id: 'c1-ff-pin-110-latam',
+        nombre: 'Tarjeta PIN 110 Diamantes Free Fire',
+        diamantes: 110,
+        region: 'LATAM',
+        usdt: 0.6891,
+        sku: 'C1-S8E46XDB',
+        providerProductId: '761db66e-9d2c-4eb3-8fde-acedea51b0e7',
+        brand: 'Free Fire',
+        imageKey: 'giftcard',
+      },
+      {
+        id: 'c1-steam-20500-co',
+        nombre: 'Tarjeta Steam Wallet 20.500 COP',
+        diamantes: 0,
+        region: 'Colombia',
+        usdt: 5.9485,
+        sku: 'C1-9ZSPR1HV',
+        providerProductId: '76f10488-09ff-4624-9af8-311e1d24f585',
+        brand: 'Steam',
+        imageKey: 'giftcard',
+      },
+      {
+        id: 'c1-gplay-10-us',
+        nombre: 'Tarjeta Google Play 10 USD (US)',
+        diamantes: 0,
+        region: 'LATAM',
+        usdt: 7.2427,
+        sku: 'C1-DD90NX6F',
+        providerProductId: '8f044e63-11e7-4b3f-90c4-0bb1500ae0f6',
+        brand: 'Google Play',
+        imageKey: 'giftcard',
+      },
+      {
+        id: 'c1-xbox-10-us',
+        nombre: 'Tarjeta Xbox Gift Card 10 USD (US)',
+        diamantes: 0,
+        region: 'LATAM',
+        usdt: 8.7478,
+        sku: 'C1-3B1CWEDN',
+        providerProductId: '44bfddeb-e545-46ca-91ec-74eb58943cc7',
+        brand: 'Xbox',
+        imageKey: 'giftcard',
+      },
+      {
+        id: 'c1-roblox-800-global',
+        nombre: 'Tarjeta Roblox 800 Robux (Global)',
+        diamantes: 0,
+        region: 'LATAM',
+        usdt: 8.9713,
+        sku: 'C1-F0MFH78E',
+        providerProductId: '1418ad82-0ca5-47a3-bd1b-38de2f2b6e0b',
+        brand: 'Roblox',
+        imageKey: 'giftcard',
+      },
+      {
+        id: 'c1-psn-10-us',
+        nombre: 'Tarjeta PlayStation Store 10 USD (US)',
+        diamantes: 0,
+        region: 'LATAM',
+        usdt: 9.3616,
+        sku: 'C1-H53A6E95',
+        providerProductId: 'c30917c6-b1f2-49b1-926a-2a3eaa374e7c',
+        brand: 'PlayStation',
+        imageKey: 'giftcard',
+      },
+      {
+        id: 'c1-steam-41000-co',
+        nombre: 'Tarjeta Steam Wallet 41.000 COP',
+        diamantes: 0,
+        region: 'Colombia',
+        usdt: 12.0076,
+        sku: 'C1-YWZV67C4',
+        providerProductId: '1b5f204a-f45c-4297-836b-72567ca261b2',
+        brand: 'Steam',
+        imageKey: 'giftcard',
+      },
+      {
+        id: 'c1-netflix-15-us',
+        nombre: 'Tarjeta de Regalo Netflix 15 USD (US)',
+        diamantes: 0,
+        region: 'LATAM',
+        usdt: 14.7478,
+        sku: 'C1-NMV27GKQ',
+        providerProductId: '676095be-084e-483b-a1c4-9354d5e8c1cf',
+        brand: 'Netflix',
+        imageKey: 'giftcard',
+      },
+    ];
+
+    const upsertGiftCard = db.prepare(`
+      INSERT INTO products (
+        id, nombre, diamantes, region, costo_proveedor_usdt, costo_proveedor_cop,
+        precio_venta_cop, margen_pct, activo, sku_proveedor, provider_product_id,
+        redemption_coins, image_key, custom_price_locked, provider_name, product_type,
+        requires_target, brand, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 'centralone', 'gift_card', 0, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        nombre = excluded.nombre,
+        diamantes = excluded.diamantes,
+        region = excluded.region,
+        costo_proveedor_usdt = excluded.costo_proveedor_usdt,
+        costo_proveedor_cop = excluded.costo_proveedor_cop,
+        precio_venta_cop = excluded.precio_venta_cop,
+        margen_pct = excluded.margen_pct,
+        activo = excluded.activo,
+        sku_proveedor = excluded.sku_proveedor,
+        provider_product_id = excluded.provider_product_id,
+        image_key = excluded.image_key,
+        provider_name = excluded.provider_name,
+        product_type = excluded.product_type,
+        requires_target = excluded.requires_target,
+        brand = excluded.brand,
+        updated_at = excluded.updated_at
+    `);
+
+    for (const g of giftCardCatalog) {
+      const costoCop = Math.round(g.usdt * rate);
+      const precioVentaCop = calculateSellingPriceCop(costoCop, margin);
+      const actualMargin = computeActualMarginPct(costoCop, precioVentaCop);
+      const activo = actualMargin >= 12 ? 1 : 0;
+
+      upsertGiftCard.run(
+        g.id,
+        g.nombre,
+        g.diamantes,
+        g.region,
+        g.usdt,
+        costoCop,
+        precioVentaCop,
+        actualMargin,
+        activo,
+        g.sku,
+        g.providerProductId,
+        g.imageKey,
+        g.brand,
+        now
+      );
+    }
+
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('catalog_v3_centralone_applied', '1', ?)`
+    ).run(now);
+  }
+
+  // Migración v4: Migrar todos los paquetes Free Fire a Central One Global y retirar completamente Recargazo
+  const catalogV4CentralOneOnlyApplied = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'catalog_v4_centralone_only_applied'`)
+    .get() as { value: string } | undefined;
+
+  if (!catalogV4CentralOneOnlyApplied) {
+    const centralOnePresets: Array<{
+      id: string;
+      usdt: number;
+      sku: string;
+      providerProductId: string;
+    }> = [
+      {
+        id: 'ff-semanal-lite-co',
+        usdt: 0.3623,
+        sku: 'C1-7ZDQKS93',
+        providerProductId: '47bba141-8980-47f7-b4bd-2e264c2d9930',
+      },
+      {
+        id: 'ff-110-co',
+        usdt: 0.7088,
+        sku: 'C1-1VV8KDEM',
+        providerProductId: 'e7d8be5d-de17-4731-a3a0-9c6554c5ca78',
+      },
+      {
+        id: 'ff-semanal-co',
+        usdt: 1.5152,
+        sku: 'C1-P0EEEKPC',
+        providerProductId: 'e30be2a9-6490-4a21-a160-780aa679804c',
+      },
+      {
+        id: 'ff-341-co',
+        usdt: 2.134,
+        sku: 'C1-XRYZEHKP',
+        providerProductId: 'bb0a8212-916e-4c9a-ad22-170fa9732734',
+      },
+      {
+        id: 'ff-booyah-co',
+        usdt: 2.3861,
+        sku: 'C1-C0X3WDE6',
+        providerProductId: '7eed3f72-b3fb-45e6-b8e5-9503e4aafcfa',
+      },
+      {
+        id: 'ff-572-co',
+        usdt: 3.5062,
+        sku: 'C1-VV2BJ3S8',
+        providerProductId: '0cbc02a5-2e65-41d3-899e-917abd1a2dd1',
+      },
+      {
+        id: 'ff-1166-co',
+        usdt: 6.7081,
+        sku: 'C1-6K7C1XZG',
+        providerProductId: 'afad588d-54f9-4227-9c0b-9889a9135370',
+      },
+      {
+        id: 'ff-mensual-latam',
+        usdt: 7.0709,
+        sku: 'C1-8W9JVE0Z',
+        providerProductId: '6f98867c-a84e-418e-ab54-83f1da1fdee2',
+      },
+      {
+        id: 'ff-2398-latam',
+        usdt: 13.2637,
+        sku: 'C1-1Y48D5A7',
+        providerProductId: '72b92180-b858-41fc-8e9d-bc402c16db80',
+      },
+      {
+        id: 'ff-6160-latam',
+        usdt: 33.7689,
+        sku: 'C1-NRND5B5N',
+        providerProductId: 'e839259e-79e5-474e-b6e8-0c83f876ac6a',
+      },
+    ];
+
+    const txV4 = db.prepare('BEGIN IMMEDIATE');
+    txV4.run();
+    try {
+      for (const preset of centralOnePresets) {
+        const dupRows = db
+          .prepare(
+            `SELECT id FROM products WHERE id != ? AND (sku_proveedor = ? OR provider_product_id = ?)`
+          )
+          .all(preset.id, preset.sku, preset.providerProductId) as Array<{ id: string }>;
+
+        for (const dup of dupRows) {
+          db.prepare(`UPDATE orders SET product_id = ? WHERE product_id = ?`).run(preset.id, dup.id);
+          db.prepare(`UPDATE price_history SET product_id = ? WHERE product_id = ?`).run(
+            preset.id,
+            dup.id
+          );
+          db.prepare(`UPDATE raffles SET premio_product_id = ? WHERE premio_product_id = ?`).run(
+            preset.id,
+            dup.id
+          );
+          db.prepare(`UPDATE vip_diamond_rewards SET product_id = ? WHERE product_id = ?`).run(
+            preset.id,
+            dup.id
+          );
+          db.prepare(`DELETE FROM products WHERE id = ?`).run(dup.id);
+        }
+
+        const existingPreset = db
+          .prepare(`SELECT id, precio_venta_cop, custom_price_locked FROM products WHERE id = ?`)
+          .get(preset.id) as
+          | { id: string; precio_venta_cop: number; custom_price_locked: number }
+          | undefined;
+
+        if (existingPreset) {
+          const newCostCop = Math.round(preset.usdt * rate);
+          const nextSellCop =
+            existingPreset.custom_price_locked === 1
+              ? existingPreset.precio_venta_cop
+              : calculateSellingPriceCop(newCostCop, margin);
+          const actualMargin = computeActualMarginPct(newCostCop, nextSellCop);
+          const activo = existingPreset.custom_price_locked === 1 || actualMargin >= 12 ? 1 : 0;
+
+          db.prepare(
+            `UPDATE products
+             SET provider_name = 'centralone',
+                 sku_proveedor = ?,
+                 provider_product_id = ?,
+                 costo_proveedor_usdt = ?,
+                 costo_proveedor_cop = ?,
+                 precio_venta_cop = ?,
+                 margen_pct = ?,
+                 activo = ?,
+                 product_type = 'game_topup',
+                 requires_target = 1,
+                 brand = 'Free Fire',
+                 target_fields = '["player_id"]',
+                 updated_at = ?
+             WHERE id = ?`
+          ).run(
+            preset.sku,
+            preset.providerProductId,
+            preset.usdt,
+            newCostCop,
+            nextSellCop,
+            actualMargin,
+            activo,
+            now,
+            preset.id
+          );
+        }
+      }
+
+      // Convertir o desactivar cualquier fila residual de recargazo
+      db.prepare(
+        `UPDATE products SET provider_name = 'centralone', activo = 0, updated_at = ? WHERE provider_name = 'recargazo'`
+      ).run(now);
+
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('catalog_v4_centralone_only_applied', '1', ?)`
+      ).run(now);
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      console.error('Error en migración catalog_v4_centralone_only_applied:', err);
+    }
   }
 
   // Seed & Migrate Missions (TikTok + retos avanzados)
@@ -794,4 +1300,200 @@ export function recordAuditLog(actor: string, accion: string, entidad: string, d
   db.prepare(
     `INSERT INTO audit_log (id, actor, accion, entidad, detalle, fecha) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(ulid(), actor, accion, entidad, JSON.stringify(detalle), new Date().toISOString());
+}
+
+/**
+ * Migra de forma atómica e idempotente (máximo 1 vez por cuenta Google y 1 vez por invitado)
+ * el saldo de Fichas, órdenes, racha, misiones, descuentos, boletas de sorteo y cooldowns.
+ */
+export function mergeGuestAccountToFirebaseUser(
+  guestUserId: string,
+  targetUserId: string
+): { ok: boolean; alreadyMerged: boolean; mergedFichas: number; mergedOrders: number } {
+  if (
+    !/^usr_[a-zA-Z0-9_-]{4,60}$/.test(guestUserId) ||
+    (!targetUserId.startsWith('fb_') && !targetUserId.startsWith('acct_'))
+  ) {
+    return { ok: false, alreadyMerged: false, mergedFichas: 0, mergedOrders: 0 };
+  }
+
+  const now = new Date().toISOString();
+  const tx = db.prepare('BEGIN IMMEDIATE');
+  tx.run();
+
+  try {
+    const priorGuest = db
+      .prepare(`SELECT guest_user_id FROM guest_migrations WHERE guest_user_id = ? OR target_user_id = ?`)
+      .get(guestUserId, targetUserId) as { guest_user_id: string } | undefined;
+
+    if (priorGuest) {
+      db.exec('COMMIT');
+      return { ok: true, alreadyMerged: true, mergedFichas: 0, mergedOrders: 0 };
+    }
+
+    // Asegurar ambas billeteras
+    db.prepare(`INSERT OR IGNORE INTO wallets (user_id, saldo, updated_at) VALUES (?, 0, ?)`).run(
+      targetUserId,
+      now
+    );
+
+    const guestWallet = db
+      .prepare(`SELECT saldo FROM wallets WHERE user_id = ?`)
+      .get(guestUserId) as { saldo: number } | undefined;
+    const guestSaldo = Math.max(0, guestWallet?.saldo || 0);
+
+    // 1. Transferir órdenes del invitado
+    const ordersUpdate = db
+      .prepare(`UPDATE orders SET user_id = ?, updated_at = ? WHERE user_id = ?`)
+      .run(targetUserId, now, guestUserId);
+    const mergedOrders = Number(ordersUpdate.changes || 0);
+
+    // 2. Transferir descuentos sin usar
+    db.prepare(`UPDATE user_discounts SET user_id = ? WHERE user_id = ?`).run(targetUserId, guestUserId);
+
+    // 3. Transferir boletas de sorteo (evitando duplicar ticket gratis por sorteo)
+    const guestTickets = db
+      .prepare(`SELECT id, raffle_id, source FROM raffle_tickets WHERE user_id = ?`)
+      .all(guestUserId) as Array<{ id: string; raffle_id: string; source: string }>;
+
+    for (const t of guestTickets) {
+      if (t.source === 'gratis') {
+        const hasTargetFree = db
+          .prepare(`SELECT id FROM raffle_tickets WHERE raffle_id = ? AND user_id = ? AND source = 'gratis'`)
+          .get(t.raffle_id, targetUserId);
+        if (hasTargetFree) {
+          db.prepare(`DELETE FROM raffle_tickets WHERE id = ?`).run(t.id);
+          continue;
+        }
+      }
+      db.prepare(`UPDATE raffle_tickets SET user_id = ? WHERE id = ?`).run(targetUserId, t.id);
+    }
+
+    // 4. Combinar racha diaria (conservar racha máxima / fecha más reciente)
+    const guestStreak = db
+      .prepare(`SELECT dias_consecutivos, ultimo_dia FROM streaks WHERE user_id = ?`)
+      .get(guestUserId) as { dias_consecutivos: number; ultimo_dia: string | null } | undefined;
+    const targetStreak = db
+      .prepare(`SELECT dias_consecutivos, ultimo_dia FROM streaks WHERE user_id = ?`)
+      .get(targetUserId) as { dias_consecutivos: number; ultimo_dia: string | null } | undefined;
+
+    if (guestStreak) {
+      const mergedDays = Math.max(guestStreak.dias_consecutivos, targetStreak?.dias_consecutivos || 0);
+      const latestDay =
+        !targetStreak?.ultimo_dia || (guestStreak.ultimo_dia && guestStreak.ultimo_dia > targetStreak.ultimo_dia)
+          ? guestStreak.ultimo_dia
+          : targetStreak.ultimo_dia;
+      db.prepare(
+        `INSERT INTO streaks (user_id, dias_consecutivos, ultimo_dia) VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET dias_consecutivos = excluded.dias_consecutivos, ultimo_dia = excluded.ultimo_dia`
+      ).run(targetUserId, mergedDays, latestDay);
+      db.prepare(`DELETE FROM streaks WHERE user_id = ?`).run(guestUserId);
+    }
+
+    // 5. Combinar progreso de misiones y reclamos sociales
+    const guestMissions = db
+      .prepare(`SELECT mission_id, progreso, completada FROM mission_progress WHERE user_id = ?`)
+      .all(guestUserId) as Array<{ mission_id: string; progreso: number; completada: number }>;
+
+    for (const gm of guestMissions) {
+      const tm = db
+        .prepare(`SELECT progreso, completada FROM mission_progress WHERE user_id = ? AND mission_id = ?`)
+        .get(targetUserId, gm.mission_id) as { progreso: number; completada: number } | undefined;
+      const nextProg = Math.max(gm.progreso, tm?.progreso || 0);
+      const nextDone = Math.max(gm.completada, tm?.completada || 0);
+      db.prepare(
+        `INSERT INTO mission_progress (user_id, mission_id, progreso, completada) VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, mission_id) DO UPDATE SET progreso = excluded.progreso, completada = excluded.completada`
+      ).run(targetUserId, gm.mission_id, nextProg, nextDone);
+    }
+    db.prepare(`DELETE FROM mission_progress WHERE user_id = ?`).run(guestUserId);
+    db.prepare(`UPDATE social_claims SET user_id = ? WHERE user_id = ?`).run(targetUserId, guestUserId);
+
+    const guestVisits = db
+      .prepare(`SELECT mission_id, visit_token, opened_at FROM mission_link_visits WHERE user_id = ?`)
+      .all(guestUserId) as Array<{ mission_id: string; visit_token: string; opened_at: string }>;
+    for (const v of guestVisits) {
+      db.prepare(
+        `INSERT OR IGNORE INTO mission_link_visits (user_id, mission_id, visit_token, opened_at) VALUES (?, ?, ?, ?)`
+      ).run(targetUserId, v.mission_id, v.visit_token, v.opened_at);
+    }
+    db.prepare(`DELETE FROM mission_link_visits WHERE user_id = ?`).run(guestUserId);
+
+    // 6. Combinar cooldowns conservando el mayor tiempo de espera (evita saltar cooldown al vincular)
+    const guestCooldowns = db
+      .prepare(`SELECT juego, disponible_desde FROM game_cooldowns WHERE user_id = ?`)
+      .all(guestUserId) as Array<{ juego: string; disponible_desde: string }>;
+    for (const c of guestCooldowns) {
+      const tc = db
+        .prepare(`SELECT disponible_desde FROM game_cooldowns WHERE user_id = ? AND juego = ?`)
+        .get(targetUserId, c.juego) as { disponible_desde: string } | undefined;
+      const maxUntil =
+        !tc || c.disponible_desde > tc.disponible_desde ? c.disponible_desde : tc.disponible_desde;
+      db.prepare(
+        `INSERT INTO game_cooldowns (user_id, juego, disponible_desde) VALUES (?, ?, ?)
+         ON CONFLICT(user_id, juego) DO UPDATE SET disponible_desde = excluded.disponible_desde`
+      ).run(targetUserId, c.juego, maxUntil);
+    }
+    db.prepare(`DELETE FROM game_cooldowns WHERE user_id = ?`).run(guestUserId);
+
+    // 6b. Transferir reclamos VIP sin duplicar hitos ni cofres mensuales
+    const guestVipClaims = db
+      .prepare(
+        `SELECT claim_key, tier_id, coins_awarded, tickets_awarded, created_at FROM vip_claims WHERE user_id = ?`
+      )
+      .all(guestUserId) as Array<{
+      claim_key: string;
+      tier_id: string;
+      coins_awarded: number;
+      tickets_awarded: number;
+      created_at: string;
+    }>;
+    for (const vc of guestVipClaims) {
+      db.prepare(
+        `INSERT OR IGNORE INTO vip_claims (user_id, claim_key, tier_id, coins_awarded, tickets_awarded, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(targetUserId, vc.claim_key, vc.tier_id, vc.coins_awarded, vc.tickets_awarded, vc.created_at);
+    }
+    db.prepare(`DELETE FROM vip_claims WHERE user_id = ?`).run(guestUserId);
+    db.prepare(`UPDATE vip_diamond_rewards SET user_id = ?, updated_at = ? WHERE user_id = ?`).run(
+      targetUserId,
+      now,
+      guestUserId
+    );
+
+    // 7. Transferir saldo de Fichas mediante doble entrada sin alterar prize_budget
+    if (guestSaldo > 0) {
+      const targetWallet = db
+        .prepare(`SELECT saldo FROM wallets WHERE user_id = ?`)
+        .get(targetUserId) as { saldo: number };
+      const nextTargetSaldo = targetWallet.saldo + guestSaldo;
+
+      db.prepare(`UPDATE wallets SET saldo = 0, updated_at = ? WHERE user_id = ?`).run(now, guestUserId);
+      db.prepare(`UPDATE wallets SET saldo = ?, updated_at = ? WHERE user_id = ?`).run(
+        nextTargetSaldo,
+        now,
+        targetUserId
+      );
+      db.prepare(
+        `INSERT INTO coins_ledger (id, user_id, delta, motivo, referencia_id, saldo_resultante, fecha)
+         VALUES (?, ?, ?, 'guest_migration_out', ?, 0, ?)`
+      ).run(ulid(), guestUserId, -guestSaldo, targetUserId, now);
+      db.prepare(
+        `INSERT INTO coins_ledger (id, user_id, delta, motivo, referencia_id, saldo_resultante, fecha)
+         VALUES (?, ?, ?, 'guest_migration_in', ?, ?, ?)`
+      ).run(ulid(), targetUserId, guestSaldo, guestUserId, nextTargetSaldo, now);
+    }
+
+    db.prepare(
+      `INSERT INTO guest_migrations (guest_user_id, target_user_id, merged_fichas, merged_orders, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(guestUserId, targetUserId, guestSaldo, mergedOrders, now);
+
+    db.exec('COMMIT');
+    return { ok: true, alreadyMerged: false, mergedFichas: guestSaldo, mergedOrders };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Error en mergeGuestAccountToFirebaseUser:', err);
+    return { ok: false, alreadyMerged: false, mergedFichas: 0, mergedOrders: 0 };
+  }
 }

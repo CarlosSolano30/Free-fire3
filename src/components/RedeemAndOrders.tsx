@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
-import { CheckCircle2, Clock, Coins, Search, ShieldAlert, Sparkles, XCircle } from 'lucide-react';
+import { Check, CheckCircle2, Clock, Coins, Copy, History, Search, ShieldAlert, XCircle } from 'lucide-react';
 import type { CatalogProduct, DynamicsOverview, OrderDetail } from '../types';
 import { apiFetch, formatCop } from '../utils/api';
-import { fireDeliveryConfetti } from '../utils/celebration';
-import { playTone } from '../utils/sound';
+import { copyToClipboard } from '../utils/clipboard';
+import { fireDeliveryConfetti, formatRelativeTimeEs } from '../utils/celebration';
+import { playRechargeSuccessSound, playTone } from '../utils/sound';
+import { useAuth } from '../contexts/AuthContext';
+import { useToast } from '../contexts/ToastContext';
+import { AccountSyncBanner } from './AccountSyncBanner';
+import { OrderStatusReceiptCard } from './OrderStatusAnimations';
 
 interface RedeemViewProps {
   products: CatalogProduct[];
@@ -12,6 +16,8 @@ interface RedeemViewProps {
 }
 
 export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
+  const { authReady, authVersion, profile, saveFavoritePlayer } = useAuth();
+  const { showToast } = useToast();
   const [overview, setOverview] = useState<DynamicsOverview | null>(null);
   const [playerId, setPlayerId] = useState('');
   const [verifiedNick, setVerifiedNick] = useState<string | null>(null);
@@ -25,8 +31,15 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
   }, []);
 
   useEffect(() => {
+    if (!authReady) return;
     void loadOverview();
-  }, [loadOverview]);
+  }, [authReady, authVersion, loadOverview]);
+
+  useEffect(() => {
+    if (profile?.favoritePlayerId && !playerId) {
+      setPlayerId(profile.favoritePlayerId);
+    }
+  }, [profile?.favoritePlayerId, playerId]);
 
   const redeemable = products.filter((p) => p.redemption_coins !== null && p.redemption_coins > 0);
 
@@ -43,7 +56,7 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
     setPlayerId(clean);
     setVerifying(true);
     const { ok, data } = await apiFetch<{ valid?: boolean; playerName?: string | null; error?: string }>(
-      '/api/recargazo/validate-player',
+      '/api/players/validate',
       {
         method: 'POST',
         body: JSON.stringify({ playerId: clean }),
@@ -57,6 +70,7 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
     }
     setVerifiedNick(data.playerName);
     playTone('success');
+    void saveFavoritePlayer(clean, data.playerName);
   };
 
   const handleRedeem = async (product: CatalogProduct) => {
@@ -69,6 +83,7 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
     const { ok, data } = await apiFetch<{
       ok: boolean;
       orderRef?: string;
+      estado?: string;
       error?: string;
     }>('/api/redeem', {
       method: 'POST',
@@ -86,23 +101,38 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
       return;
     }
 
-    playTone('win');
+    if (data.estado === 'completed') {
+      playRechargeSuccessSound();
+    } else {
+      playTone('success');
+    }
+    showToast({
+      title: 'Canje confirmado',
+      description: `${product.nombre} · Orden ${data.orderRef}`,
+      variant: 'success',
+    });
     onRedeemed(data.orderRef);
   };
 
   return (
     <div className="mx-auto max-w-[1100px] px-4 sm:px-6 py-8 sm:py-12 space-y-8">
+      <AccountSyncBanner compact />
+
       <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-950 dark:text-white">
             Tienda de Canje de Fichas
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Cada canje crea una orden real con origen "canje" y despacho automático a tu ID. Mínimo de canje:{' '}
+            Cada canje crea una orden real con origen "canje" y despacho automático a tu ID. Mínimo base:{' '}
             <span className="font-mono-num font-semibold text-slate-900 dark:text-white">
               {(overview?.minRedeemCoins || 1500).toLocaleString('es-CO')} Fichas
             </span>
-            .
+            {overview?.vipSummary && overview.vipSummary.redeemDiscountPct > 0 && (
+              <span className="ml-2 font-semibold text-emerald-600 dark:text-emerald-400">
+                · Nivel {overview.vipSummary.tierName}: {overview.vipSummary.redeemDiscountPct}% OFF aplicado en Fichas
+              </span>
+            )}
           </p>
         </div>
         <div className="flex items-center gap-2.5 rounded-xl border border-orange-500/30 bg-orange-500/10 px-4 py-2.5">
@@ -155,7 +185,12 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
         {redeemable.map((product) => {
-          const required = product.redemption_coins || 0;
+          const baseRequired = product.redemption_coins || 0;
+          const vipRedeemPct = overview?.vipSummary?.redeemDiscountPct || 0;
+          const required =
+            vipRedeemPct > 0
+              ? Math.max(100, Math.round(baseRequired * (1 - vipRedeemPct / 100)))
+              : baseRequired;
           const balance = overview?.walletBalance || 0;
           const canAfford = balance >= required;
           const missing = Math.max(0, required - balance);
@@ -165,7 +200,10 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
               className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 flex flex-col justify-between space-y-4"
             >
               <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">{product.region}</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {product.region}
+                  {vipRedeemPct > 0 ? ` · Dto. VIP ${vipRedeemPct}%` : ''}
+                </p>
                 <h2 className="font-display text-lg font-bold text-slate-950 dark:text-white mt-1">
                   {product.nombre}
                 </h2>
@@ -177,9 +215,16 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
               </div>
 
               <div className="pt-3 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between gap-3">
-                <span className="font-mono-num text-lg font-extrabold text-orange-500">
-                  {required.toLocaleString('es-CO')} Fichas
-                </span>
+                <div>
+                  {vipRedeemPct > 0 && required < baseRequired && (
+                    <span className="block font-mono-num text-xs text-slate-400 line-through">
+                      {baseRequired.toLocaleString('es-CO')} Fichas
+                    </span>
+                  )}
+                  <span className="font-mono-num text-lg font-extrabold text-orange-500">
+                    {required.toLocaleString('es-CO')} Fichas
+                  </span>
+                </div>
                 <button
                   type="button"
                   disabled={!canAfford || !verifiedNick || redeemingId === product.id}
@@ -203,21 +248,95 @@ interface OrderResultProps {
 }
 
 export function OrdersAndResultView({ initialOrderRef, onGoCatalog }: OrderResultProps) {
-  const [lookupRef, setLookupRef] = useState(initialOrderRef || '');
+  const { authReady, authVersion, isAuthenticated, profile } = useAuth();
+  const { showToast } = useToast();
+  const [lookupInput, setLookupInput] = useState(initialOrderRef || '');
   const [selectedOrder, setSelectedOrder] = useState<OrderDetail | null>(null);
+  const [playerOrders, setPlayerOrders] = useState<OrderDetail[]>([]);
+  const [queriedPlayerId, setQueriedPlayerId] = useState<string | null>(null);
+  const [lookupError, setLookupError] = useState<string | null>(null);
   const [myOrders, setMyOrders] = useState<OrderDetail[]>([]);
   const [loading, setLoading] = useState(false);
+  const [copiedRowRef, setCopiedRowRef] = useState<string | null>(null);
   const celebratedRefsRef = useRef<Set<string>>(new Set());
+
+  const handleCopyRowRef = async (e: React.MouseEvent, orderRef: string) => {
+    e.stopPropagation();
+    const ok = await copyToClipboard(orderRef);
+    if (!ok) {
+      playTone('error');
+      showToast({ title: 'No se pudo copiar la orden', variant: 'error', dedupeKey: 'copy-action' });
+      return;
+    }
+    setCopiedRowRef(orderRef);
+    playTone('click');
+    showToast({
+      title: 'Número de orden copiado',
+      description: orderRef,
+      variant: 'success',
+      dedupeKey: 'copy-action',
+    });
+    setTimeout(() => setCopiedRowRef((prev) => (prev === orderRef ? null : prev)), 1600);
+  };
 
   const fetchOrder = useCallback(async (ref: string, silent = false) => {
     if (!ref.trim()) return;
-    if (!silent) setLoading(true);
-    const { ok, data } = await apiFetch<{ order?: OrderDetail }>(`/api/orders/${encodeURIComponent(ref.trim())}`);
+    if (!silent) {
+      setLoading(true);
+      setLookupError(null);
+    }
+    const { ok, data } = await apiFetch<{ order?: OrderDetail; error?: string }>(
+      `/api/orders/${encodeURIComponent(ref.trim().toUpperCase())}`
+    );
     if (!silent) setLoading(false);
     if (ok && data.order) {
       setSelectedOrder(data.order);
+      setQueriedPlayerId(null);
+      setPlayerOrders([]);
+    } else if (!silent) {
+      setLookupError(data.error || 'No se encontró ninguna orden con esa referencia.');
     }
   }, []);
+
+  const fetchByPlayerId = useCallback(async (rawPlayerId: string, silent = false) => {
+    const cleanId = rawPlayerId.replace(/\D+/g, '').trim();
+    if (!/^\d{5,16}$/.test(cleanId)) {
+      setLookupError('Ingresa un ID numérico de Free Fire válido (5 a 16 dígitos) o una referencia BD-...');
+      return;
+    }
+    if (!silent) {
+      setLoading(true);
+      setLookupError(null);
+    }
+    const { ok, data } = await apiFetch<{ playerId?: string; orders?: OrderDetail[]; error?: string }>(
+      `/api/orders/by-player/${encodeURIComponent(cleanId)}`
+    );
+    if (!silent) setLoading(false);
+    if (!ok) {
+      setLookupError(data.error || 'No se pudo consultar el historial para ese ID.');
+      return;
+    }
+    const list = data.orders || [];
+    setQueriedPlayerId(cleanId);
+    setPlayerOrders(list);
+    if (list.length > 0) {
+      setSelectedOrder(list[0]);
+    } else {
+      setSelectedOrder(null);
+    }
+  }, []);
+
+  const handleLookupSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = lookupInput.trim();
+    if (!raw) return;
+    playTone('click');
+    if (/^BD-/i.test(raw)) {
+      void fetchOrder(raw);
+    } else {
+      void fetchByPlayerId(raw);
+    }
+  };
 
   const loadMine = useCallback(async () => {
     const { ok, data } = await apiFetch<{ orders?: OrderDetail[] }>('/api/orders/user/mine');
@@ -225,22 +344,24 @@ export function OrdersAndResultView({ initialOrderRef, onGoCatalog }: OrderResul
   }, []);
 
   useEffect(() => {
+    if (!authReady) return;
     void loadMine();
     if (initialOrderRef) {
       void fetchOrder(initialOrderRef);
+    } else if (profile?.favoritePlayerId && !lookupInput) {
+      setLookupInput(profile.favoritePlayerId);
+      void fetchByPlayerId(profile.favoritePlayerId, true);
     }
-  }, [initialOrderRef, fetchOrder, loadMine]);
+  }, [authReady, authVersion, initialOrderRef, profile?.favoritePlayerId, fetchOrder, fetchByPlayerId, loadMine]);
 
-  // Celebración con confeti cuando la orden seleccionada figura como entregada con éxito
   useEffect(() => {
     if (!selectedOrder || selectedOrder.estado !== 'completed') return;
     if (celebratedRefsRef.current.has(selectedOrder.order_ref)) return;
     celebratedRefsRef.current.add(selectedOrder.order_ref);
     fireDeliveryConfetti();
-    playTone('win');
+    playRechargeSuccessSound();
   }, [selectedOrder]);
 
-  // Auto-actualización cada 4s mientras la orden está en espera o entregándose
   useEffect(() => {
     if (!selectedOrder) return;
     const isPending = ['pending_payment', 'pending_verification', 'paid', 'delivering'].includes(
@@ -275,158 +396,129 @@ export function OrdersAndResultView({ initialOrderRef, onGoCatalog }: OrderResul
 
   return (
     <div className="mx-auto max-w-[1000px] px-4 sm:px-6 py-8 sm:py-12 space-y-8">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-950 dark:text-white">
-            Estado de Órdenes
-          </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400">
-            Consulta tu comprobante, referencia y estado real de entrega.
-          </p>
+      <AccountSyncBanner compact />
+
+      <section className="rounded-2xl border border-orange-500/30 bg-white dark:bg-[#11151E] p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-950 dark:text-white flex items-center gap-2.5">
+              <History className="h-6 w-6 text-orange-500 shrink-0" />
+              <span>Historial de Recargas por ID</span>
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+              Ingresa tu ID de Free Fire para consultar sus recargas recientes al instante, o busca por referencia <span className="font-mono-num">BD-...</span>.
+            </p>
+          </div>
         </div>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void fetchOrder(lookupRef);
-          }}
-          className="flex gap-2"
-        >
+        <form onSubmit={handleLookupSubmit} className="flex flex-col sm:flex-row gap-2.5">
           <input
             type="text"
-            placeholder="Buscar referencia BD-..."
-            value={lookupRef}
-            onChange={(e) => setLookupRef(e.target.value)}
-            className="min-h-[44px] rounded-xl border border-slate-300 dark:border-white/[0.14] bg-white dark:bg-[#11151E] px-3.5 text-xs font-mono-num focus:border-blue-500 focus:outline-none"
+            placeholder="Ej: 2379867405 (ID Free Fire) o BD-..."
+            value={lookupInput}
+            onChange={(e) => setLookupInput(e.target.value)}
+            className="min-h-[46px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-4 text-sm font-mono-num focus:border-orange-500 focus:outline-none"
           />
           <button
             type="submit"
-            className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+            disabled={loading}
+            className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-orange-500 px-5 py-2.5 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
           >
             <Search className="h-4 w-4" />
-            Buscar
+            {loading ? 'Consultando...' : 'Consultar historial'}
           </button>
         </form>
-      </div>
+
+        {lookupError && (
+          <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+            {lookupError}
+          </p>
+        )}
+      </section>
 
       {loading && <div className="h-36 rounded-2xl bg-slate-200 dark:bg-white/[0.06] animate-pulse" />}
 
-      {selectedOrder && (() => {
-        const meta = statusMeta(selectedOrder.estado);
-        const StatusIcon = meta.Icon;
-        const isCompleted = selectedOrder.estado === 'completed';
-        return (
-          <motion.section
-            key={selectedOrder.order_ref}
-            initial={{ opacity: 0, y: 10, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            transition={{ type: 'spring', stiffness: 320, damping: 24 }}
-            className={`relative overflow-hidden rounded-2xl border p-6 space-y-4 ${
-              isCompleted
-                ? 'border-emerald-500/45 bg-gradient-to-br from-emerald-500/12 via-white dark:via-[#11151E] to-orange-500/12'
-                : 'border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E]'
-            }`}
-          >
-            {isCompleted && (
-              <motion.div
-                aria-hidden="true"
-                initial={{ x: '-120%' }}
-                animate={{ x: '240%' }}
-                transition={{ duration: 1.6, ease: [0.16, 1, 0.3, 1] }}
-                className="pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/20 to-transparent -skew-x-12"
-              />
-            )}
+      {queriedPlayerId && (
+        <section className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-lg font-bold text-slate-950 dark:text-white">
+              Recargas recientes del ID{' '}
+              <span className="font-mono-num text-orange-500">{queriedPlayerId}</span>
+            </h2>
+            <span className="font-mono-num text-xs text-slate-500">
+              {playerOrders.length} {playerOrders.length === 1 ? 'registro' : 'registros'}
+            </span>
+          </div>
 
-            <div className="relative flex flex-wrap items-center justify-between gap-3">
-              <div className={`inline-flex items-center gap-2 text-sm font-bold ${meta.tone}`}>
-                <StatusIcon className="h-5 w-5" />
-                <span>{meta.label}</span>
-              </div>
-
-              {isCompleted && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    playTone('win');
-                    fireDeliveryConfetti();
-                  }}
-                  className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl border border-orange-500/35 bg-orange-500/10 px-3 py-1.5 text-xs font-semibold text-orange-600 dark:text-orange-300 hover:bg-orange-500/20 active:scale-[0.98] transition-all"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  Celebrar recarga
-                </button>
-              )}
+          {playerOrders.length === 0 ? (
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              No encontramos recargas recientes registradas para este ID todavía.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500">
+                  <tr>
+                    <th className="py-2.5 pr-4">Referencia</th>
+                    <th className="py-2.5 pr-4">Paquete</th>
+                    <th className="py-2.5 pr-4">Nick</th>
+                    <th className="py-2.5 pr-4">Monto</th>
+                    <th className="py-2.5 pr-4">Estado</th>
+                    <th className="py-2.5">Fecha</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                  {playerOrders.map((o) => {
+                    const meta = statusMeta(o.estado);
+                    return (
+                      <tr
+                        key={o.order_ref}
+                        onClick={() => setSelectedOrder(o)}
+                        className="cursor-pointer hover:bg-slate-50 dark:hover:bg-white/[0.03]"
+                      >
+                        <td className="py-3 pr-4 font-mono-num font-semibold">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span>{o.order_ref}</span>
+                            <button
+                              type="button"
+                              aria-label={`Copiar orden ${o.order_ref}`}
+                              onClick={(e) => void handleCopyRowRef(e, o.order_ref)}
+                              className="p-1 rounded-md text-slate-400 hover:text-orange-500 hover:bg-orange-500/10 transition-colors"
+                            >
+                              {copiedRowRef === o.order_ref ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </td>
+                        <td className="py-3 pr-4">{o.product_name}</td>
+                        <td className="py-3 pr-4">{o.nick_verificado}</td>
+                        <td className="py-3 pr-4 font-mono-num">
+                          {o.origen === 'canje' ? 'Canje' : formatCop(o.monto_cop)}
+                        </td>
+                        <td className={`py-3 pr-4 font-semibold ${meta.tone}`}>{meta.label}</td>
+                        <td className="py-3 font-mono-num text-slate-500">
+                          {formatRelativeTimeEs(o.updated_at || o.created_at)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
+          )}
+        </section>
+      )}
 
-            {isCompleted && (
-              <motion.div
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.12, duration: 0.28 }}
-                className="relative flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-emerald-700 dark:text-emerald-300"
-              >
-                <span className="inline-flex items-center gap-1 font-medium">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Pago validado
-                </span>
-                <span aria-hidden="true" className="text-slate-400">·</span>
-                <span className="inline-flex items-center gap-1 font-medium">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Despacho procesado
-                </span>
-                <span aria-hidden="true" className="text-slate-400">·</span>
-                <span className="inline-flex items-center gap-1 font-semibold">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Acreditado en ID {selectedOrder.player_id}
-                </span>
-              </motion.div>
-            )}
-
-            <div className="relative grid grid-cols-2 sm:grid-cols-4 gap-4 pt-2 border-t border-slate-100 dark:border-white/[0.06] text-xs">
-              <div>
-                <p className="text-slate-500">Referencia</p>
-                <p className="font-mono-num font-semibold mt-0.5 break-all">{selectedOrder.order_ref}</p>
-              </div>
-              <div>
-                <p className="text-slate-500">Paquete</p>
-                <p className="font-semibold mt-0.5">{selectedOrder.product_name}</p>
-              </div>
-              <div>
-                <p className="text-slate-500">Jugador</p>
-                <p className="font-semibold mt-0.5">
-                  {selectedOrder.nick_verificado} ({selectedOrder.player_id})
-                </p>
-              </div>
-              <div>
-                <p className="text-slate-500">Total / Origen</p>
-                <p className="font-mono-num font-semibold mt-0.5">
-                  {selectedOrder.origen === 'canje' ? 'Canje Fichas' : formatCop(selectedOrder.monto_cop)}
-                </p>
-              </div>
-            </div>
-
-            {selectedOrder.provider_order_id && (
-              <p className="relative text-xs font-mono-num text-slate-500">
-                ID de despacho proveedor: {selectedOrder.provider_order_id}
-              </p>
-            )}
-
-            <div className="relative pt-2">
-              <button
-                type="button"
-                onClick={onGoCatalog}
-                className="min-h-[44px] rounded-xl bg-orange-500 px-5 py-2 text-xs font-semibold text-white hover:bg-orange-600"
-              >
-                Hacer otra recarga
-              </button>
-            </div>
-          </motion.section>
-        );
-      })()}
+      {selectedOrder && (
+        <OrderStatusReceiptCard order={selectedOrder} onGoCatalog={onGoCatalog} />
+      )}
 
       <section className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-6 space-y-4">
         <h2 className="font-display text-lg font-bold text-slate-950 dark:text-white">
-          Historial de tus órdenes en este navegador
+          {isAuthenticated ? 'Historial de tu cuenta' : 'Historial de tus órdenes en este navegador'}
         </h2>
         {myOrders.length === 0 ? (
           <p className="text-sm text-slate-600 dark:text-slate-400">
@@ -453,7 +545,23 @@ export function OrdersAndResultView({ initialOrderRef, onGoCatalog }: OrderResul
                       onClick={() => setSelectedOrder(o)}
                       className="cursor-pointer hover:bg-slate-50 dark:hover:bg-white/[0.03]"
                     >
-                      <td className="py-3 pr-4 font-mono-num font-semibold">{o.order_ref}</td>
+                      <td className="py-3 pr-4 font-mono-num font-semibold">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{o.order_ref}</span>
+                          <button
+                            type="button"
+                            aria-label={`Copiar orden ${o.order_ref}`}
+                            onClick={(e) => void handleCopyRowRef(e, o.order_ref)}
+                            className="p-1 rounded-md text-slate-400 hover:text-orange-500 hover:bg-orange-500/10 transition-colors"
+                          >
+                            {copiedRowRef === o.order_ref ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </td>
                       <td className="py-3 pr-4">{o.product_name}</td>
                       <td className="py-3 pr-4">
                         {o.nick_verificado} · <span className="font-mono-num">{o.player_id}</span>

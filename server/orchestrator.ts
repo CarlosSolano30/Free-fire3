@@ -1,12 +1,12 @@
 import { ulid } from 'ulid';
 import {
-  createOrder as recargazoCreateOrder,
-  getBalance as recargazoGetBalance,
-  getProducts as recargazoGetProducts,
-  isRecargazoConfigured,
-  RECARGAZO_FREE_FIRE_2_PRODUCT_ID,
-  RECARGAZO_FREE_FIRE_PRODUCT_ID,
-} from '../lib/recargazo.ts';
+  createCentralOneOrder,
+  extractCentralOneCodes,
+  getCentralOneBalance,
+  getCentralOneCatalog,
+  getCentralOneOrder,
+  isCentralOneConfigured,
+} from '../lib/centralone.ts';
 import {
   appendCoinsLedger,
   calculateSellingPriceCop,
@@ -16,6 +16,7 @@ import {
   getUsdCopRate,
   recordAuditLog,
 } from './db.ts';
+import { getUserVipStats } from './vip.ts';
 
 export interface ProductRow {
   id: string;
@@ -31,6 +32,13 @@ export interface ProductRow {
   provider_product_id: string;
   redemption_coins: number | null;
   image_key: string;
+  custom_price_locked?: number;
+  provider_name?: string;
+  product_type?: string;
+  requires_target?: number;
+  brand?: string;
+  target_fields?: string | null;
+  target_schema?: string | null;
   updated_at: string;
 }
 
@@ -52,10 +60,69 @@ export interface OrderRow {
   customer_whatsapp: string | null;
   client_ip: string | null;
   provider_order_id: string | null;
+  delivered_codes?: string | null;
+  target_payload?: string | null;
+  proof_hash?: string | null;
   discount_pct: number;
   created_at: string;
   updated_at: string;
 }
+
+export const CENTRALONE_FF_DIAMOND_MAP: Record<
+  string,
+  { productId: string; sku: string; usdt: number }
+> = {
+  'ff-semanal-lite-co': {
+    productId: '47bba141-8980-47f7-b4bd-2e264c2d9930',
+    sku: 'C1-7ZDQKS93',
+    usdt: 0.3623,
+  },
+  'ff-110-co': {
+    productId: 'e7d8be5d-de17-4731-a3a0-9c6554c5ca78',
+    sku: 'C1-1VV8KDEM',
+    usdt: 0.7088,
+  },
+  'ff-semanal-co': {
+    productId: 'e30be2a9-6490-4a21-a160-780aa679804c',
+    sku: 'C1-P0EEEKPC',
+    usdt: 1.5152,
+  },
+  'ff-341-co': {
+    productId: 'bb0a8212-916e-4c9a-ad22-170fa9732734',
+    sku: 'C1-XRYZEHKP',
+    usdt: 2.134,
+  },
+  'ff-booyah-co': {
+    productId: '7eed3f72-b3fb-45e6-b8e5-9503e4aafcfa',
+    sku: 'C1-C0X3WDE6',
+    usdt: 2.3861,
+  },
+  'ff-572-co': {
+    productId: '0cbc02a5-2e65-41d3-899e-917abd1a2dd1',
+    sku: 'C1-VV2BJ3S8',
+    usdt: 3.5062,
+  },
+  'ff-1166-co': {
+    productId: 'afad588d-54f9-4227-9c0b-9889a9135370',
+    sku: 'C1-6K7C1XZG',
+    usdt: 6.7081,
+  },
+  'ff-mensual-latam': {
+    productId: '6f98867c-a84e-418e-ab54-83f1da1fdee2',
+    sku: 'C1-8W9JVE0Z',
+    usdt: 7.0709,
+  },
+  'ff-2398-latam': {
+    productId: '72b92180-b858-41fc-8e9d-bc402c16db80',
+    sku: 'C1-1Y48D5A7',
+    usdt: 13.2637,
+  },
+  'ff-6160-latam': {
+    productId: 'e839259e-79e5-474e-b6e8-0c83f876ac6a',
+    sku: 'C1-NRND5B5N',
+    usdt: 33.7689,
+  },
+};
 
 function logProviderCall(params: {
   orderId: string | null;
@@ -78,8 +145,8 @@ function logProviderCall(params: {
 }
 
 /**
- * Ejecuta la entrega al proveedor Recargazo con idempotencia estricta,
- * verificación de saldo previo, reintento único en caso de falla, y acreditación post-entrega.
+ * Ejecuta la entrega al proveedor Central One Global
+ * con idempotencia estricta, verificación de saldo previo, reintento único y acreditación post-entrega.
  */
 export async function deliverOrderToProvider(
   orderRef: string,
@@ -88,6 +155,7 @@ export async function deliverOrderToProvider(
   ok: boolean;
   estado: string;
   providerOrderId?: string | null;
+  deliveredCodes?: string[];
   alreadyDelivered?: boolean;
   error?: string;
 }> {
@@ -145,111 +213,177 @@ export async function deliverOrderToProvider(
     };
   }
 
-  // 1. Verificar saldo en Recargazo con getBalance()
-  const isTestMode = process.env.RECARGAZO_TEST_MODE !== 'false';
-  const balance = await recargazoGetBalance();
+  const c1Preset = CENTRALONE_FF_DIAMOND_MAP[product.id];
+  const c1TestMode = process.env.CENTRALONE_TEST_MODE === 'true';
+  const c1Balance = await getCentralOneBalance();
   logProviderCall({
     orderId: order.id,
-    request: { endpoint: '/balance', method: 'GET' },
-    response: balance ?? { error: 'unavailable_or_missing_key' },
-    httpStatus: balance ? 200 : 0,
+    request: { provider: 'centralone', endpoint: '/balance', method: 'GET' },
+    response: c1Balance ?? { error: 'unavailable_or_missing_key' },
+    httpStatus: c1Balance ? 200 : 0,
     intento: 1,
   });
 
-  if (!isTestMode && (!balance || balance.balance < product.costo_proveedor_usdt)) {
+  const requiredUsd = product.costo_proveedor_usdt || c1Preset?.usdt || 0;
+
+  if (!c1TestMode && (!c1Balance || c1Balance.availableBalance < requiredUsd)) {
     db.prepare(`UPDATE orders SET estado = 'manual_review', updated_at = ? WHERE id = ?`).run(
       new Date().toISOString(),
       order.id
     );
     recordAuditLog(actor, 'delivery_blocked_low_balance', 'orders', {
+      provider: 'centralone',
       orderRef,
-      requiredUsdt: product.costo_proveedor_usdt,
-      currentUsdt: balance?.balance ?? null,
+      requiredUsd,
+      currentUsd: c1Balance?.availableBalance ?? null,
     });
     return {
       ok: false,
       estado: 'manual_review',
-      error: 'Saldo en Recargazo insuficiente para entrega automática. Orden enviada a revisión manual.',
+      error: !c1Balance
+        ? 'Central One Global no está conectado aún (configura CENTRALONE_API_KEY en el panel Admin). Orden enviada a revisión manual.'
+        : 'Saldo USD insuficiente en Central One Global para entrega automática. Orden enviada a revisión manual.',
     };
   }
 
-  // 2. Llamar a createOrder (máximo 2 intentos: inicial + 1 reintento)
-  let finalResult = await recargazoCreateOrder(product.sku_proveedor, order.player_id, order.order_ref, {
-    test: isTestMode,
+  const catalogItemId = c1Preset ? c1Preset.productId : product.provider_product_id;
+  const requiresTarget = (product.requires_target ?? 1) === 1;
+
+  let parsedTargetPayload: Record<string, string> | null = null;
+  if (order.target_payload) {
+    try {
+      const rawObj = JSON.parse(order.target_payload) as Record<string, unknown>;
+      if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
+        const cleanObj: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rawObj)) {
+          if (typeof v === 'string' && v.trim()) {
+            cleanObj[k] = v.trim();
+          } else if (typeof v === 'number') {
+            cleanObj[k] = String(v);
+          }
+        }
+        if (Object.keys(cleanObj).length > 0) {
+          parsedTargetPayload = cleanObj;
+        }
+      }
+    } catch {
+      parsedTargetPayload = null;
+    }
+  }
+
+  let finalC1 = await createCentralOneOrder({
+    catalogItemId,
+    quantity: 1,
+    playerId: requiresTarget ? order.player_id : null,
+    targetPayload: requiresTarget ? parsedTargetPayload : null,
+    requiresTarget,
+    idempotencyKey: order.order_ref,
   });
   logProviderCall({
     orderId: order.id,
-    request: finalResult.rawCall.requestPayload,
-    response: finalResult.rawCall.responsePayload,
-    httpStatus: finalResult.httpStatus,
+    request: { provider: 'centralone', payload: finalC1.rawCall.requestPayload },
+    response: finalC1.rawCall.responsePayload,
+    httpStatus: finalC1.httpStatus,
     intento: 1,
   });
 
-  if (!finalResult.ok || !finalResult.data) {
-    // Reintento único automático
-    finalResult = await recargazoCreateOrder(product.sku_proveedor, order.player_id, order.order_ref, {
-      test: isTestMode,
+  if (!finalC1.ok || !finalC1.data) {
+    finalC1 = await createCentralOneOrder({
+      catalogItemId,
+      quantity: 1,
+      playerId: requiresTarget ? order.player_id : null,
+      targetPayload: requiresTarget ? parsedTargetPayload : null,
+      requiresTarget,
+      idempotencyKey: order.order_ref,
     });
     logProviderCall({
       orderId: order.id,
-      request: finalResult.rawCall.requestPayload,
-      response: finalResult.rawCall.responsePayload,
-      httpStatus: finalResult.httpStatus,
+      request: { provider: 'centralone', payload: finalC1.rawCall.requestPayload },
+      response: finalC1.rawCall.responsePayload,
+      httpStatus: finalC1.httpStatus,
       intento: 2,
     });
   }
 
-  if (!finalResult.ok || !finalResult.data) {
+  if (!finalC1.ok || !finalC1.data) {
     db.prepare(`UPDATE orders SET estado = 'manual_review', updated_at = ? WHERE id = ?`).run(
       new Date().toISOString(),
       order.id
     );
     recordAuditLog(actor, 'delivery_failed_manual_review', 'orders', {
+      provider: 'centralone',
       orderRef,
-      error: finalResult.error,
-      httpStatus: finalResult.httpStatus,
+      error: finalC1.error,
+      httpStatus: finalC1.httpStatus,
     });
     return {
       ok: false,
       estado: 'manual_review',
       error:
-        finalResult.error?.message ||
-        'El proveedor no pudo completar la entrega tras 2 intentos. Requiere revisión manual.',
+        finalC1.error?.message ||
+        'Central One Global no pudo completar la entrega tras 2 intentos. Requiere revisión manual.',
     };
   }
 
-  // 3. Entrega exitosa
-  const providerOrderId = finalResult.data.id;
-  const completedAt = new Date().toISOString();
-  db.prepare(
-    `UPDATE orders SET estado = 'completed', provider_order_id = ?, updated_at = ? WHERE id = ?`
-  ).run(providerOrderId, completedAt, order.id);
+  const providerOrderId = String(finalC1.data.id || finalC1.data.order_id || `C1-${order.order_ref}`);
+  let deliveredCodes = extractCentralOneCodes(finalC1.data);
 
-  // 4. Si es compra en COP, acreditar Fichas, Tickets de Sorteo y Misiones
+  // Para Gift Cards/PINs, si los códigos aún no vinieron en el POST inicial, consultar una vez GET /orders/{id}
+  if (deliveredCodes.length === 0 && product.product_type === 'gift_card' && finalC1.data.id) {
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    const polled = await getCentralOneOrder(String(finalC1.data.id));
+    if (polled) {
+      deliveredCodes = extractCentralOneCodes(polled);
+      logProviderCall({
+        orderId: order.id,
+        request: { provider: 'centralone', endpoint: `/orders/${finalC1.data.id}`, method: 'GET' },
+        response: polled,
+        httpStatus: 200,
+        intento: 1,
+      });
+    }
+  }
+
+  // 3. Entrega exitosa
+  const completedAt = new Date().toISOString();
+  const serializedCodes = deliveredCodes.length > 0 ? JSON.stringify(deliveredCodes) : null;
+  db.prepare(
+    `UPDATE orders SET estado = 'completed', provider_order_id = ?, delivered_codes = ?, updated_at = ? WHERE id = ?`
+  ).run(providerOrderId, serializedCodes, completedAt, order.id);
+
+  // 4. Si es compra en COP, acreditar Fichas (con multiplicador VIP), Tickets de Sorteo y Misiones
   if (order.origen === 'compra' && order.monto_cop > 0) {
-    const coinsEarned = Math.max(10, Math.floor(order.monto_cop / 1000) * 2);
+    const vipTier = getUserVipStats(order.user_id).currentTier;
+    const baseCoins = Math.max(10, Math.floor(order.monto_cop / 1000) * 2);
+    const coinsEarned = Math.max(10, Math.round(baseCoins * vipTier.purchaseCoinsMultiplier));
     appendCoinsLedger({
       userId: order.user_id,
       delta: coinsEarned,
-      motivo: 'reward_purchase',
+      motivo: vipTier.purchaseCoinsMultiplier > 1 ? `reward_purchase_vip_${vipTier.id}` : 'reward_purchase',
       referenciaId: order.order_ref,
     });
 
-    // Tickets de sorteo semanal
     const raffle = db.prepare(`SELECT * FROM raffles WHERE estado = 'activo' LIMIT 1`).get() as
       | { id: string; ticket_amount_cop: number }
       | undefined;
     if (raffle) {
-      const ticketsCount = Math.max(1, Math.floor(order.monto_cop / raffle.ticket_amount_cop));
+      const baseTickets = Math.max(1, Math.floor(order.monto_cop / raffle.ticket_amount_cop));
+      const ticketsCount = baseTickets + (vipTier.bonusTicketsPerPurchase || 0);
       const insertTicket = db.prepare(
-        `INSERT INTO raffle_tickets (id, raffle_id, user_id, order_id, source, fecha) VALUES (?, ?, ?, ?, 'compra', ?)`
+        `INSERT INTO raffle_tickets (id, raffle_id, user_id, order_id, source, fecha) VALUES (?, ?, ?, ?, ?, ?)`
       );
       for (let i = 0; i < ticketsCount; i++) {
-        insertTicket.run(ulid(), raffle.id, order.user_id, order.id, completedAt);
+        insertTicket.run(
+          ulid(),
+          raffle.id,
+          order.user_id,
+          order.id,
+          i < baseTickets ? 'compra' : 'vip_bonus',
+          completedAt
+        );
       }
     }
 
-    // Misiones de compra y sorteo
     const totalCompletedBuys = (
       db
         .prepare(
@@ -268,20 +402,18 @@ export async function deliverOrderToProvider(
 
   recordAuditLog(actor, 'order_delivered', 'orders', {
     orderRef,
+    provider: 'centralone',
     providerOrderId,
+    codesCount: deliveredCodes.length,
     origen: order.origen,
     playerId: order.player_id,
-    notifications: {
-      email: order.customer_email || null,
-      whatsapp: order.customer_whatsapp || null,
-      status: 'dispatched',
-    },
   });
 
   return {
     ok: true,
     estado: 'completed',
     providerOrderId,
+    deliveredCodes,
   };
 }
 
@@ -325,22 +457,123 @@ export function incrementMissionProgress(userId: string, missionId: string, delt
   updateMissionProgress(userId, missionId, current + delta);
 }
 
+
+
+function normalizeCentralOneRegion(region?: string, market?: string): string {
+  const raw = String(region || market || '').trim();
+  if (!raw) return 'Global';
+  const upper = raw.toUpperCase();
+  if (upper === 'CO' || upper === 'COL' || upper === 'COLOMBIA') return 'Colombia';
+  if (upper === 'LATAM' || upper === 'LA' || upper === 'LAM' || upper === 'LATINOAMERICA') return 'LATAM';
+  if (upper === 'GLOBAL' || upper === 'GLB' || upper === 'WW' || upper === 'WORLDWIDE') return 'Global';
+  if (upper === 'US' || upper === 'USA' || upper === 'UNITED STATES') return 'USA';
+  if (upper === 'BR' || upper === 'BRA' || upper === 'BRAZIL' || upper === 'BRASIL') return 'Brasil';
+  if (upper === 'MX' || upper === 'MEX' || upper === 'MEXICO') return 'México';
+  if (upper === 'EU' || upper === 'EUR' || upper === 'EUROPE' || upper === 'EUROPA') return 'Europa';
+  return raw.length <= 3 ? upper : raw.slice(0, 48);
+}
+
+function normalizeCentralOneBrand(familyName?: string, itemName?: string): string {
+  const rawFamily = String(familyName || '').trim();
+  const candidate = rawFamily || String(itemName || '').trim();
+  if (!candidate) return 'Otros';
+  if (/free\s*fire/i.test(candidate)) return 'Free Fire';
+  if (/mobile\s*legends/i.test(candidate)) return 'Mobile Legends';
+  if (/pubg/i.test(candidate)) return 'PUBG Mobile';
+  if (/call\s*of\s*duty|cod\s*mobile/i.test(candidate)) return 'Call of Duty';
+  if (/valorant/i.test(candidate)) return 'Valorant';
+  if (/genshin/i.test(candidate)) return 'Genshin Impact';
+  if (/brawl\s*stars/i.test(candidate)) return 'Brawl Stars';
+  if (/clash\s*royale/i.test(candidate)) return 'Clash Royale';
+  if (/clash\s*of\s*clans/i.test(candidate)) return 'Clash of Clans';
+  if (/honor\s*of\s*kings/i.test(candidate)) return 'Honor of Kings';
+  if (/blood\s*strike/i.test(candidate)) return 'Blood Strike';
+  if (/delta\s*force/i.test(candidate)) return 'Delta Force';
+  if (/roblox/i.test(candidate)) return 'Roblox';
+  if (/steam/i.test(candidate)) return 'Steam';
+  if (/netflix/i.test(candidate)) return 'Netflix';
+  if (/playstation|psn/i.test(candidate)) return 'PlayStation';
+  if (/xbox/i.test(candidate)) return 'Xbox';
+  if (/google\s*play/i.test(candidate)) return 'Google Play';
+  if (/nintendo/i.test(candidate)) return 'Nintendo';
+  if (/razer\s*gold/i.test(candidate)) return 'Razer Gold';
+  if (/apple|itunes/i.test(candidate)) return 'Apple';
+  if (/spotify/i.test(candidate)) return 'Spotify';
+  if (/amazon/i.test(candidate)) return 'Amazon';
+  if (/minecraft/i.test(candidate)) return 'Minecraft';
+  if (/fortnite/i.test(candidate)) return 'Fortnite';
+  if (/league\s*of\s*legends|\blol\b/i.test(candidate)) return 'League of Legends';
+  if (rawFamily) return rawFamily.slice(0, 64);
+  return candidate.split(/[-–|:]/)[0].trim().split(/\s+/).slice(0, 3).join(' ').slice(0, 64) || 'Otros';
+}
+
+function extractTargetFieldsJson(targetFields: unknown, targetSchema: unknown): string | null {
+  const fields: string[] = [];
+  if (Array.isArray(targetFields)) {
+    for (const f of targetFields) {
+      if (typeof f === 'string' && f.trim()) {
+        fields.push(f.trim());
+      } else if (f && typeof f === 'object') {
+        const obj = f as Record<string, unknown>;
+        const key = obj.name || obj.key || obj.field || obj.id;
+        if (typeof key === 'string' && key.trim()) {
+          fields.push(key.trim());
+        }
+      }
+    }
+  } else if (targetSchema && typeof targetSchema === 'object') {
+    const schema = targetSchema as { properties?: Record<string, unknown> };
+    if (schema.properties && typeof schema.properties === 'object') {
+      for (const key of Object.keys(schema.properties)) {
+        if (key.trim()) fields.push(key.trim());
+      }
+    }
+  }
+  return fields.length > 0 ? JSON.stringify(Array.from(new Set(fields))) : null;
+}
+
+function extractFreeFireDiamonds(name: string, brand: string, productType: string): number {
+  if (brand !== 'Free Fire' || productType !== 'game_topup') return 0;
+  const match = name.match(/(\d[\d.,]*)\s*(?:diamonds?|diamantes?)/i);
+  if (!match) return 0;
+  const parsed = Number.parseInt(match[1].replace(/[.,]/g, ''), 10);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 100000 ? parsed : 0;
+}
+
 /**
- * Cron / sincronización de catálogo desde Recargazo:
- * Actualiza costos en COP, registra price_history e inactiva SKUs con margen < 12%.
+ * Importa y sincroniza TODO el catálogo completo de Central One Global (todos los juegos y tarjetas de regalo).
  */
-export async function syncCatalogFromRecargazo(actor = 'cron'): Promise<{
+export async function syncCatalogFromCentralOne(actor = 'cron'): Promise<{
   ok: boolean;
   updated: number;
+  inserted: number;
   inactivated: number;
+  gamesCount: number;
+  giftCardsCount: number;
   message: string;
 }> {
-  if (!isRecargazoConfigured()) {
+  if (!isCentralOneConfigured()) {
     return {
       ok: false,
       updated: 0,
+      inserted: 0,
       inactivated: 0,
-      message: 'RECARGAZO_API_KEY no configurada en el servidor; manteniendo catálogo local vigente.',
+      gamesCount: 0,
+      giftCardsCount: 0,
+      message: 'CENTRALONE_API_KEY no configurada en el servidor.',
+    };
+  }
+
+  const catalogItems = await getCentralOneCatalog();
+  if (!catalogItems) {
+    return {
+      ok: false,
+      updated: 0,
+      inserted: 0,
+      inactivated: 0,
+      gamesCount: 0,
+      giftCardsCount: 0,
+      message: 'No se pudo consultar el catálogo de Central One Global.',
     };
   }
 
@@ -348,49 +581,240 @@ export async function syncCatalogFromRecargazo(actor = 'cron'): Promise<{
   const defaultMargin = getDefaultMarginPct();
   const now = new Date().toISOString();
   let updated = 0;
+  let inserted = 0;
   let inactivated = 0;
 
-  for (const prodId of [RECARGAZO_FREE_FIRE_PRODUCT_ID, RECARGAZO_FREE_FIRE_2_PRODUCT_ID]) {
-    const detail = await recargazoGetProducts(prodId);
-    if (!detail || !detail.offers) continue;
+  const existingAll = db.prepare(`SELECT * FROM products`).all() as unknown as ProductRow[];
+  const existingById = new Map<string, ProductRow>();
+  const existingBySku = new Map<string, ProductRow>();
+  const existingByProviderPid = new Map<string, ProductRow>();
 
-    for (const offer of detail.offers) {
-      const existing = db
-        .prepare(`SELECT * FROM products WHERE sku_proveedor = ?`)
-        .get(offer.id) as ProductRow | undefined;
-
-      const usdt = Number.parseFloat(offer.price) || 0;
-      if (usdt <= 0) continue;
-      const newCostCop = Math.round(usdt * rate);
-
-      if (existing) {
-        if (existing.costo_proveedor_cop !== newCostCop) {
-          db.prepare(
-            `INSERT INTO price_history (id, product_id, costo_anterior, costo_nuevo, fecha) VALUES (?, ?, ?, ?, ?)`
-          ).run(ulid(), existing.id, existing.costo_proveedor_cop, newCostCop, now);
-        }
-
-        const locked = (existing as ProductRow & { custom_price_locked?: number }).custom_price_locked === 1;
-        const nextSellCop = locked
-          ? existing.precio_venta_cop
-          : calculateSellingPriceCop(newCostCop, defaultMargin);
-        const actualMargin = computeActualMarginPct(newCostCop, nextSellCop);
-        const shouldBeActive = offer.in_stock && (locked || actualMargin >= 12) ? 1 : 0;
-        if (shouldBeActive === 0) inactivated++;
-
-        db.prepare(
-          `UPDATE products SET costo_proveedor_usdt = ?, costo_proveedor_cop = ?, precio_venta_cop = ?, margen_pct = ?, activo = ?, updated_at = ? WHERE id = ?`
-        ).run(usdt, newCostCop, nextSellCop, actualMargin, shouldBeActive, now, existing.id);
-        updated++;
-      }
+  for (const row of existingAll) {
+    existingById.set(row.id, row);
+    existingBySku.set(row.sku_proveedor, row);
+    if (row.provider_name === 'centralone') {
+      existingByProviderPid.set(row.provider_product_id, row);
     }
   }
 
-  recordAuditLog(actor, 'catalog_sync', 'products', { updated, inactivated, rate });
+  const insertStmt = db.prepare(`
+    INSERT INTO products (
+      id, nombre, diamantes, region, costo_proveedor_usdt, costo_proveedor_cop,
+      precio_venta_cop, margen_pct, activo, sku_proveedor, provider_product_id,
+      redemption_coins, image_key, custom_price_locked, provider_name, product_type,
+      requires_target, brand, target_fields, target_schema, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 'centralone', ?, ?, ?, ?, ?, ?)
+  `);
+
+  const updateStmt = db.prepare(`
+    UPDATE products
+    SET nombre = ?, diamantes = ?, region = ?, costo_proveedor_usdt = ?, costo_proveedor_cop = ?,
+        precio_venta_cop = ?, margen_pct = ?, activo = ?, sku_proveedor = ?, provider_product_id = ?,
+        image_key = ?, product_type = ?, requires_target = ?, brand = ?, target_fields = ?,
+        target_schema = ?, updated_at = ?
+    WHERE id = ?
+  `);
+
+  const priceHistoryStmt = db.prepare(
+    `INSERT INTO price_history (id, product_id, costo_anterior, costo_nuevo, fecha) VALUES (?, ?, ?, ?, ?)`
+  );
+
+  const seenCentralOneProductIds = new Set<string>();
+  const seenRemoteSkus = new Set<string>();
+
+  const tx = db.prepare('BEGIN IMMEDIATE');
+  tx.run();
+  try {
+    for (const remote of catalogItems) {
+      if (!remote || !remote.product_id || !remote.sku) continue;
+      if (seenRemoteSkus.has(remote.sku)) continue;
+      seenRemoteSkus.add(remote.sku);
+      seenCentralOneProductIds.add(remote.product_id);
+
+      const usd = Number.parseFloat(remote.reseller_price) || 0;
+      const typeStr = `${remote.product_type || ''} ${remote.category || ''}`.toLowerCase();
+      const productType: 'gift_card' | 'game_topup' =
+        remote.product_type === 'gift_card' ||
+        remote.category === 'gift_card' ||
+        /gift|voucher|pin/.test(typeStr)
+          ? 'gift_card'
+          : 'game_topup';
+
+      const requiresTarget =
+        typeof remote.requires_target === 'boolean'
+          ? remote.requires_target
+            ? 1
+            : 0
+          : productType === 'gift_card'
+          ? 0
+          : 1;
+
+      const displayName = String(remote.display_name || remote.name || remote.sku).trim();
+      const brand = normalizeCentralOneBrand(remote.product_family_name, displayName);
+      const region = normalizeCentralOneRegion(remote.region, remote.market);
+      const targetFieldsJson = extractTargetFieldsJson(remote.target_fields, remote.target_schema);
+      const targetSchemaJson =
+        remote.target_schema && typeof remote.target_schema === 'object'
+          ? JSON.stringify(remote.target_schema)
+          : null;
+
+      const existing =
+        existingBySku.get(remote.sku) ||
+        existingByProviderPid.get(remote.product_id) ||
+        existingById.get(`c1_${remote.product_id}`);
+
+      if (existing && existing.provider_name !== 'centralone') {
+        // Evitar colisionar si el SKU perteneciera a otro proveedor (no debería ocurrir)
+        continue;
+      }
+
+      if (usd <= 0 || remote.status !== 'active') {
+        if (existing && existing.activo === 1) {
+          db.prepare(`UPDATE products SET activo = 0, updated_at = ? WHERE id = ?`).run(now, existing.id);
+          inactivated++;
+        }
+        continue;
+      }
+
+      const newCostCop = Math.max(100, Math.round(usd * rate));
+      const locked = existing?.custom_price_locked === 1;
+      const rawSell = Math.max(1000, Math.ceil((newCostCop * (1 + defaultMargin / 100)) / 1000) * 1000);
+      const nextSellCop = locked ? existing!.precio_venta_cop : rawSell;
+      const actualMargin = computeActualMarginPct(newCostCop, nextSellCop);
+      const shouldBeActive =
+        remote.status === 'active' && Boolean(remote.in_stock) && (locked || actualMargin >= 12) ? 1 : 0;
+      if (shouldBeActive === 0) inactivated++;
+
+      const isCuratedPreset = Boolean(
+        existing && (existing.id.startsWith('ff-') || /^c1-[a-z]+-/i.test(existing.id))
+      );
+
+      if (existing) {
+        if (existing.costo_proveedor_cop !== newCostCop && isCuratedPreset) {
+          priceHistoryStmt.run(ulid(), existing.id, existing.costo_proveedor_cop, newCostCop, now);
+        }
+
+        const nextName = isCuratedPreset ? existing.nombre : displayName;
+        const nextDiamonds = isCuratedPreset
+          ? existing.diamantes
+          : extractFreeFireDiamonds(displayName, brand, productType);
+        const nextImageKey = isCuratedPreset
+          ? existing.image_key
+          : productType === 'gift_card'
+          ? 'giftcard'
+          : brand === 'Free Fire'
+          ? 'diamonds'
+          : 'game';
+
+        updateStmt.run(
+          nextName,
+          nextDiamonds,
+          region,
+          usd,
+          newCostCop,
+          nextSellCop,
+          actualMargin,
+          shouldBeActive,
+          remote.sku,
+          remote.product_id,
+          nextImageKey,
+          productType,
+          requiresTarget,
+          brand,
+          targetFieldsJson,
+          targetSchemaJson,
+          now,
+          existing.id
+        );
+        updated++;
+      } else {
+        if (!remote.in_stock) continue;
+        const newId = `c1_${remote.product_id}`;
+        const diamantes = extractFreeFireDiamonds(displayName, brand, productType);
+        const imageKey =
+          productType === 'gift_card' ? 'giftcard' : brand === 'Free Fire' ? 'diamonds' : 'game';
+
+        insertStmt.run(
+          newId,
+          displayName,
+          diamantes,
+          region,
+          usd,
+          newCostCop,
+          nextSellCop,
+          actualMargin,
+          shouldBeActive,
+          remote.sku,
+          remote.product_id,
+          imageKey,
+          productType,
+          requiresTarget,
+          brand,
+          targetFieldsJson,
+          targetSchemaJson,
+          now
+        );
+        inserted++;
+      }
+    }
+
+    // Inactivar productos previos de Central One que desaparecieron del feed remoto
+    for (const row of existingAll) {
+      if (
+        row.provider_name === 'centralone' &&
+        row.activo === 1 &&
+        !seenCentralOneProductIds.has(row.provider_product_id) &&
+        !seenRemoteSkus.has(row.sku_proveedor)
+      ) {
+        db.prepare(`UPDATE products SET activo = 0, updated_at = ? WHERE id = ?`).run(now, row.id);
+        inactivated++;
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Error importando catálogo Central One Global:', err);
+    return {
+      ok: false,
+      updated: 0,
+      inserted: 0,
+      inactivated: 0,
+      gamesCount: 0,
+      giftCardsCount: 0,
+      message: err instanceof Error ? err.message : 'Error guardando el catálogo en base de datos.',
+    };
+  }
+
+  const counts = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN COALESCE(product_type, 'game_topup') = 'gift_card' THEN 1 ELSE 0 END) as gift_cards,
+         SUM(CASE WHEN COALESCE(product_type, 'game_topup') != 'gift_card' THEN 1 ELSE 0 END) as games
+       FROM products WHERE activo = 1`
+    )
+    .get() as { gift_cards: number | null; games: number | null };
+
+  const gamesCount = counts.games || 0;
+  const giftCardsCount = counts.gift_cards || 0;
+
+  recordAuditLog(actor, 'centralone_catalog_sync', 'products', {
+    inserted,
+    updated,
+    inactivated,
+    rate,
+    remoteTotal: catalogItems.length,
+    gamesCount,
+    giftCardsCount,
+  });
+
   return {
     ok: true,
     updated,
+    inserted,
     inactivated,
-    message: `Sincronización completada: ${updated} paquetes actualizados.`,
+    gamesCount,
+    giftCardsCount,
+    message: `Catálogo Central One Global sincronizado: ${inserted} nuevos, ${updated} actualizados (${gamesCount} juegos y ${giftCardsCount} tarjetas de regalo activas).`,
   };
 }

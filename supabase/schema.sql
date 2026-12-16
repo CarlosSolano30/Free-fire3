@@ -50,7 +50,7 @@ create table if not exists public.price_history (
   fecha timestamptz not null default now()
 );
 
--- 4. Auditoría de llamadas al proveedor Recargazo
+-- 4. Auditoría de llamadas al proveedor Central One Global
 create table if not exists public.provider_calls (
   id uuid primary key default gen_random_uuid(),
   order_id uuid references public.orders(id) on delete set null,

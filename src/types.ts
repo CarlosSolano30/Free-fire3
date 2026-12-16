@@ -1,3 +1,6 @@
+export type CatalogSortOption = 'recommended' | 'popular' | 'price_asc' | 'price_desc' | 'name_asc';
+export type CatalogCardCategory = 'all' | 'gaming' | 'stores' | 'streaming' | 'prepaid';
+
 export interface CatalogProduct {
   id: string;
   nombre: string;
@@ -6,8 +9,59 @@ export interface CatalogProduct {
   precio_venta_cop: number;
   activo: number;
   redemption_coins: number | null;
-  image_key: 'diamonds' | 'booyah' | string;
+  image_key: 'diamonds' | 'booyah' | 'giftcard' | 'game' | string;
+  provider_name?: 'centralone' | string;
+  product_type?: 'game_topup' | 'gift_card' | string;
+  requires_target?: number;
+  brand?: string;
+  target_fields?: string[];
+  sales_count?: number;
+  card_category?: CatalogCardCategory | null;
   updated_at: string;
+}
+
+export interface CatalogFacetBrand {
+  brand: string;
+  product_type: string;
+  count: number;
+}
+
+export interface CatalogFacetRegion {
+  region: string;
+  count: number;
+}
+
+export interface CatalogFacets {
+  counts: {
+    all: number;
+    game_topup: number;
+    gift_card: number;
+  };
+  cardTypes?: {
+    all: number;
+    gaming: number;
+    stores: number;
+    streaming: number;
+    prepaid: number;
+  };
+  brands: CatalogFacetBrand[];
+  regions: CatalogFacetRegion[];
+}
+
+export interface CatalogResponse {
+  products: CatalogProduct[];
+  total: number;
+  limit: number;
+  offset: number;
+  sort?: CatalogSortOption;
+  facets?: CatalogFacets;
+  config?: {
+    paymentGateway: string;
+    brebKey: string;
+    currency: string;
+    autoDeliveryEnabled?: boolean;
+    testMode: boolean;
+  };
 }
 
 export interface RecentDelivery {
@@ -20,6 +74,43 @@ export interface RecentDelivery {
   fecha: string;
 }
 
+export interface RechargeRankingItem {
+  rank: number;
+  nick: string;
+  playerIdMasked: string;
+  totalRecargas: number;
+  totalDiamantes: number;
+  ultimaRecarga: string;
+}
+
+export interface RechargeRankingResponse {
+  ranking: RechargeRankingItem[];
+  stats: {
+    totalOrders: number;
+    totalDiamonds: number;
+    uniquePlayers: number;
+  };
+  updatedAt: string;
+}
+
+export interface AdminNotificationItem {
+  id: string;
+  tipo: 'new_order' | 'proof_uploaded' | 'redeem_order' | string;
+  titulo: string;
+  mensaje: string;
+  order_ref: string | null;
+  monto_cop: number;
+  leida: number;
+  created_at: string;
+}
+
+export interface NotificationConfig {
+  telegramConfigured: boolean;
+  telegramChatId: string;
+  telegramTokenMasked: string;
+  webhookUrl: string;
+}
+
 export interface OrderDetail {
   order_ref: string;
   player_id: string;
@@ -28,6 +119,10 @@ export interface OrderDetail {
   product_name: string;
   diamantes: number;
   region: string;
+  product_type?: 'game_topup' | 'gift_card' | string;
+  brand?: string;
+  requires_target?: number;
+  delivered_codes?: string[] | null;
   monto_cop: number;
   metodo_pago: string;
   origen: 'compra' | 'canje' | string;
@@ -60,10 +155,135 @@ export interface GatewaySession {
   expiresAt: string;
 }
 
+export interface VipSummaryLite {
+  tierId: VipTierId;
+  tierName: string;
+  vipPoints: number;
+  totalDiamonds?: number;
+  vipRouletteUnlocked?: boolean;
+  accumulatedUnlocked?: boolean;
+  accumulatedClaimed?: boolean;
+  purchaseDiscountPct: number;
+  redeemDiscountPct: number;
+  purchaseCoinsMultiplier: number;
+  activityBonusPct: number;
+  claimableCount: number;
+}
+
+export type VipTierId = 'bronze' | 'silver' | 'gold' | 'platinum' | 'diamond';
+export type VipWheelType = 'weekly' | 'elite';
+
+export interface VipRouletteSegment {
+  id: string;
+  label: string;
+  type: 'coins' | 'diamonds';
+  value: number;
+  productId?: string;
+  weight: number;
+}
+
+export interface VipDiamondRewardItem {
+  id: string;
+  source: string;
+  diamonds: number;
+  productId: string;
+  playerId: string | null;
+  orderRef: string | null;
+  status: string;
+  createdAt: string;
+}
+
+export interface VipTierConfig {
+  id: VipTierId;
+  rank: number;
+  name: string;
+  tagline: string;
+  minPoints: number;
+  purchaseDiscountPct: number;
+  redeemDiscountPct: number;
+  purchaseCoinsMultiplier: number;
+  activityBonusPct: number;
+  extraDailyGameCap: number;
+  milestoneCoins: number;
+  milestoneTickets: number;
+  monthlyCoins: number;
+  monthlyTickets: number;
+  bonusTicketsPerPurchase: number;
+  perks: string[];
+}
+
+export interface VipOverview {
+  userId: string;
+  walletBalance: number;
+  vipPoints: number;
+  suggestedPlayerId: string;
+  stats: {
+    completedOrders: number;
+    totalSpentCop: number;
+    totalDiamonds: number;
+    streakDays: number;
+  };
+  currentTier: VipTierConfig;
+  nextTier: VipTierConfig | null;
+  pointsToNextTier: number;
+  progressPct: number;
+  tiers: VipTierConfig[];
+  milestones: Array<{
+    tierId: VipTierId;
+    name: string;
+    minPoints: number;
+    coins: number;
+    tickets: number;
+    unlocked: boolean;
+    claimed: boolean;
+    claimable: boolean;
+  }>;
+  monthlyReward: {
+    period: string;
+    eligible: boolean;
+    claimed: boolean;
+    coins: number;
+    tickets: number;
+  };
+  accumulatedRecharge: {
+    targetDiamonds: number;
+    rewardDiamonds: number;
+    currentDiamonds: number;
+    remainingDiamonds: number;
+    progressPct: number;
+    unlocked: boolean;
+    claimed: boolean;
+    orderRef: string | null;
+    rewardStatus: string | null;
+    claimedAt: string | null;
+  };
+  vipRoulettes: {
+    minDiamondsRequired: number;
+    currentDiamonds: number;
+    remainingDiamondsToUnlock: number;
+    unlocked: boolean;
+    eliteSpinCostCoins: number;
+    weeklyCooldownUntil: string | null;
+    eliteCooldownUntil: string | null;
+    weeklySegments: VipRouletteSegment[];
+    eliteSegments: VipRouletteSegment[];
+  };
+  diamondRewards: VipDiamondRewardItem[];
+  recentClaims: Array<{
+    claimKey: string;
+    tierId: string;
+    coinsAwarded: number;
+    ticketsAwarded: number;
+    createdAt: string;
+  }>;
+}
+
 export interface DynamicsOverview {
   userId: string;
   walletBalance: number;
   activeDiscountPct: number;
+  vipDiscountPct?: number;
+  vipSummary?: VipSummaryLite;
   minRedeemCoins: number;
   budget: {
     periodo: string;
