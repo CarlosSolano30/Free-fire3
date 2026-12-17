@@ -13,7 +13,17 @@ if (!fs.existsSync(DATA_DIR)) {
 
 export const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA foreign_keys = ON;');
+
+export function checkpointDatabase(mode: 'PASSIVE' | 'TRUNCATE' = 'PASSIVE'): void {
+  try {
+    db.exec(`PRAGMA wal_checkpoint(${mode});`);
+  } catch (err) {
+    console.warn('Error ejecutando checkpoint SQLite:', err);
+  }
+}
 
 export function roundCopToThousands(value: number): number {
   return Math.max(1000, Math.round(value / 1000) * 1000);
@@ -22,7 +32,7 @@ export function roundCopToThousands(value: number): number {
 export function calculateSellingPriceCop(costCop: number, marginPct: number): number {
   const safeCost = Math.max(500, costCop);
   const rawPrice = safeCost * (1 + marginPct / 100);
-  return roundCopToThousands(rawPrice);
+  return Math.max(1000, Math.ceil(rawPrice / 100) * 100);
 }
 
 export function computeActualMarginPct(costCop: number, sellCop: number): number {
@@ -34,7 +44,7 @@ export function getUsdCopRate(): number {
   const row = db.prepare(`SELECT value FROM app_settings WHERE key = 'usd_cop_rate'`).get() as
     | { value: string }
     | undefined;
-  const envVal = Number(process.env.USD_COP_RATE || 4250);
+  const envVal = Number(process.env.USD_COP_RATE || 3500);
   return row ? Number(row.value) || envVal : envVal;
 }
 
@@ -42,8 +52,62 @@ export function getDefaultMarginPct(): number {
   const row = db.prepare(`SELECT value FROM app_settings WHERE key = 'default_margin_pct'`).get() as
     | { value: string }
     | undefined;
-  const envVal = Number(process.env.DEFAULT_MARGIN_PCT || 20);
+  const envVal = Number(process.env.DEFAULT_MARGIN_PCT || 16);
   return row ? Number(row.value) || envVal : envVal;
+}
+
+export function recalculateCatalogPrices(
+  rate: number,
+  marginPct: number,
+  options?: { curatedOverrides?: Record<string, number> }
+): { updated: number } {
+  const now = new Date().toISOString();
+  const rows = db
+    .prepare(
+      `SELECT id, costo_proveedor_usdt, precio_venta_cop, custom_price_locked, activo FROM products`
+    )
+    .all() as Array<{
+    id: string;
+    costo_proveedor_usdt: number;
+    precio_venta_cop: number;
+    custom_price_locked: number;
+    activo: number;
+  }>;
+
+  const updateStmt = db.prepare(
+    `UPDATE products
+     SET costo_proveedor_cop = ?, precio_venta_cop = ?, margen_pct = ?, activo = ?, custom_price_locked = ?, updated_at = ?
+     WHERE id = ?`
+  );
+
+  let updated = 0;
+  const tx = db.prepare('BEGIN IMMEDIATE');
+  tx.run();
+  try {
+    for (const p of rows) {
+      if (p.costo_proveedor_usdt <= 0) continue;
+      const newCostCop = Math.max(100, Math.round(p.costo_proveedor_usdt * rate));
+      const overridePrice = options?.curatedOverrides?.[p.id];
+      const isLocked = overridePrice !== undefined ? 1 : p.custom_price_locked === 1 ? 1 : 0;
+      const nextSellCop =
+        overridePrice !== undefined
+          ? overridePrice
+          : p.custom_price_locked === 1
+          ? p.precio_venta_cop
+          : calculateSellingPriceCop(newCostCop, marginPct);
+      const nextMargin = computeActualMarginPct(newCostCop, nextSellCop);
+      const nextActive = nextMargin >= 12 ? 1 : 0;
+
+      updateStmt.run(newCostCop, nextSellCop, nextMargin, nextActive, isLocked, now, p.id);
+      updated++;
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return { updated };
 }
 
 export function getAutoApproveSettings(): { enabled: boolean; maxCop: number } {
@@ -352,8 +416,8 @@ export function initDatabase() {
 
   // Default settings
   const defaultSettings: Array<[string, string]> = [
-    ['usd_cop_rate', String(process.env.USD_COP_RATE || 4250)],
-    ['default_margin_pct', String(process.env.DEFAULT_MARGIN_PCT || 20)],
+    ['usd_cop_rate', String(process.env.USD_COP_RATE || 3500)],
+    ['default_margin_pct', String(process.env.DEFAULT_MARGIN_PCT || 16)],
     ['payment_gateway', String(process.env.PAYMENT_GATEWAY_PROVIDER || 'wompi')],
     ['breb_key', String(process.env.BREB_KEY || '@CSO881')],
     ['dynamics_paused', '0'],
@@ -411,6 +475,8 @@ export function initDatabase() {
     `ALTER TABLE orders ADD COLUMN delivered_codes TEXT;`,
     `ALTER TABLE orders ADD COLUMN target_payload TEXT;`,
     `ALTER TABLE orders ADD COLUMN proof_hash TEXT;`,
+    `ALTER TABLE orders ADD COLUMN verification_message TEXT;`,
+    `ALTER TABLE orders ADD COLUMN proof_analysis TEXT;`,
   ]) {
     try {
       db.exec(ddl);
@@ -973,6 +1039,92 @@ export function initDatabase() {
     } catch (err) {
       db.exec('ROLLBACK');
       console.error('Error en migración catalog_v4_centralone_only_applied:', err);
+    }
+  }
+
+  // Migración v5: Dólar a 3.500 COP, margen base saludable (25%) y ajuste rentable en todo el catálogo
+  const pricingV5Usd3500Applied = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'pricing_v5_usd3500_applied'`)
+    .get() as { value: string } | undefined;
+
+  if (!pricingV5Usd3500Applied) {
+    const newRate = 3500;
+    const newMargin = 25;
+    const curatedOverrides: Record<string, number> = {
+      'ff-semanal-lite-co': 2000,
+      'ff-110-co': 3500,
+      'c1-ff-pin-110-latam': 3500,
+      'ff-semanal-co': 7000,
+      'ff-341-co': 9500,
+      'ff-booyah-co': 10500,
+      'ff-572-co': 15500,
+      'ff-1166-co': 30000,
+      'ff-mensual-latam': 31500,
+      'ff-2398-latam': 59000,
+      'ff-6160-latam': 149000,
+    };
+
+    try {
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('usd_cop_rate', ?, ?)`
+      ).run(String(newRate), now);
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('default_margin_pct', ?, ?)`
+      ).run(String(newMargin), now);
+
+      recalculateCatalogPrices(newRate, newMargin, { curatedOverrides });
+
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('pricing_v5_usd3500_applied', '1', ?)`
+      ).run(now);
+    } catch (err) {
+      console.error('Error en migración pricing_v5_usd3500_applied:', err);
+    }
+  }
+
+  // Migración v6: Precios competitivos con ganancia segura (~16% base y 100D a 3.200 COP, dólar a 3.500 COP)
+  const pricingV6CompetitiveApplied = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'pricing_v6_competitive_applied'`)
+    .get() as { value: string } | undefined;
+
+  if (!pricingV6CompetitiveApplied) {
+    const newRate = 3500;
+    const newMargin = 16;
+    const curatedOverrides: Record<string, number> = {
+      'ff-semanal-lite-co': 2000,
+      'ff-110-co': 3200,
+      'c1-ff-pin-110-latam': 3200,
+      'c1_7c69c7d5-9f20-4f48-8547-88e4de9989d5': 3200,
+      'ff-semanal-co': 6400,
+      'ff-341-co': 8900,
+      'c1_7de15d87-e816-4968-877b-b79b0a5310e3': 8900,
+      'ff-booyah-co': 9800,
+      'ff-572-co': 14300,
+      'c1_ed14777e-bbc6-40eb-bd42-3dbfc3417b23': 14300,
+      'ff-1166-co': 27500,
+      'c1_a2c30a7f-a7d7-4c26-b08b-06c386a66748': 27500,
+      'ff-mensual-latam': 29000,
+      'ff-2398-latam': 54500,
+      'c1_396cc5ca-aa99-4ea4-9c44-4a53d9c5f088': 54500,
+      'ff-6160-latam': 138000,
+      'c1_1f26eb0c-a596-4f96-b840-f112708f239d': 138000,
+    };
+
+    try {
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('usd_cop_rate', ?, ?)`
+      ).run(String(newRate), now);
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('default_margin_pct', ?, ?)`
+      ).run(String(newMargin), now);
+
+      recalculateCatalogPrices(newRate, newMargin, { curatedOverrides });
+
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('pricing_v6_competitive_applied', '1', ?)`
+      ).run(now);
+    } catch (err) {
+      console.error('Error en migración pricing_v6_competitive_applied:', err);
     }
   }
 

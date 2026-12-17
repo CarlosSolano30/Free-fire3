@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, Gem, Lock, Scale, ShieldCheck } from 'lucide-react';
+import { Check, Copy, Eye, Gem, Lock, Mail, Scale, ShieldCheck } from 'lucide-react';
+import { useToast } from '../contexts/ToastContext';
+import { copyToClipboard } from '../utils/clipboard';
 import { playTone } from '../utils/sound';
 
 export type SupportTabId =
@@ -14,12 +16,34 @@ interface SupportLegalProps {
   initialTab?: SupportTabId;
 }
 
+const OFFICIAL_SUPPORT_EMAIL = 'soporte@booyahdrop.com';
+
 export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
+  const { showToast } = useToast();
   const [tab, setTab] = useState<SupportTabId>(initialTab);
+  const [copiedEmail, setCopiedEmail] = useState(false);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
+
+  const handleCopyEmail = async () => {
+    const ok = await copyToClipboard(OFFICIAL_SUPPORT_EMAIL);
+    if (!ok) {
+      playTone('error');
+      showToast({ title: 'No se pudo copiar el correo', variant: 'error' });
+      return;
+    }
+    setCopiedEmail(true);
+    playTone('click');
+    showToast({
+      title: 'Correo oficial copiado',
+      description: OFFICIAL_SUPPORT_EMAIL,
+      variant: 'success',
+      dedupeKey: 'copy-action',
+    });
+    setTimeout(() => setCopiedEmail(false), 1800);
+  };
 
   return (
     <div className="mx-auto max-w-[960px] px-4 sm:px-6 py-8 sm:py-12 space-y-6">
@@ -30,7 +54,13 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
             : 'Centro de Ayuda, Términos y Reglamento'}
         </h1>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Información clara y honesta sobre quiénes somos, el origen de los diamantes, entregas, reembolsos y sorteos en Colombia.
+          Información clara y honesta sobre quiénes somos, el origen de los diamantes, entregas, reembolsos y contacto oficial:{' '}
+          <a
+            href={`mailto:${OFFICIAL_SUPPORT_EMAIL}`}
+            className="font-mono-num font-semibold text-orange-500 hover:underline"
+          >
+            {OFFICIAL_SUPPORT_EMAIL}
+          </a>
         </p>
       </div>
 
@@ -126,7 +156,10 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
                   Trazabilidad de pago y entrega
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
-                  Cada compra genera un código único (<span className="font-mono-num font-semibold">BD-...</span>), se paga directamente por Bre-B a la llave oficial <span className="font-mono-num font-semibold">@CSO881</span>, se verifica con comprobante real y queda registrada en tu <strong>Historial ID</strong> y en el ranking en vivo.
+                  Cada compra genera un código único (<span className="font-mono-num font-semibold">BD-...</span>) y un mensaje de verificación aleatorio, se paga por Bre-B a <span className="font-mono-num font-semibold">@CSO881</span>, se valida automáticamente con análisis del comprobante y queda registrada en tu <strong>Historial ID</strong>. Atención directa en{' '}
+                  <a href={`mailto:${OFFICIAL_SUPPORT_EMAIL}`} className="font-mono-num font-semibold text-orange-500 hover:underline">
+                    {OFFICIAL_SUPPORT_EMAIL}
+                  </a>.
                 </p>
               </div>
             </div>
@@ -144,10 +177,10 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
             </h2>
             <div>
               <h3 className="font-semibold text-slate-950 dark:text-white">
-                ¿Cuánto tarda en llegar mi recarga de Free Fire?
+                ¿Cuánto tarda en llegar mi recarga de Free Fire o tarjeta digital?
               </h3>
               <p className="mt-1">
-                Al realizar tu transferencia por Bre-B a la llave oficial @CSO881 y subir el comprobante, un administrador valida el pago y la entrega automática en tu ID se dispara en segundos.
+                Al transferir por Bre-B a la llave oficial @CSO881 incluyendo el mensaje aleatorio de verificación en la nota/concepto, la página analiza tu comprobante y, si el monto y el mensaje coinciden, aprueba y despacha tu pedido automáticamente en segundos.
               </p>
             </div>
             <div>
@@ -155,7 +188,7 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
                 ¿Necesito ingresar mi correo o número telefónico para recargar?
               </h3>
               <p className="mt-1">
-                No. Solo necesitas verificar tu ID numérico de Free Fire para confirmar tu nick, transferir por Bre-B y adjuntar tu comprobante.
+                No. Solo necesitas verificar tu ID numérico de jugador para confirmar tu cuenta, transferir por Bre-B con el mensaje de verificación y adjuntar tu comprobante.
               </p>
             </div>
             <div>
@@ -175,10 +208,10 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
               Términos y Condiciones — Colombia
             </h2>
             <p>
-              BooyahDrop actúa como plataforma revendedora independiente en pesos colombianos (COP) de recargas digitales y tarjetas para Free Fire (regiones Colombia y LATAM). Al verificar tu ID de jugador y confirmar tu nick, declaras que la cuenta receptora te pertenece o está autorizada por su titular.
+              BooyahDrop actúa como plataforma revendedora independiente en pesos colombianos (COP) de recargas digitales y tarjetas para múltiples juegos y regiones. Al verificar tu ID de jugador y confirmar tu nick, declaras que la cuenta receptora te pertenece o está autorizada por su titular.
             </p>
             <p>
-              Por seguridad antifraude, el sistema limita los pedidos a un máximo de 3 órdenes por hora por ID de jugador y por dirección IP. Ninguna orden se marca como pagada sin validación explícita del administrador sobre un comprobante Bre-B válido.
+              Por seguridad antifraude, el sistema limita los pedidos a un máximo de 3 órdenes por hora por ID de jugador y por dirección IP. Ninguna orden se marca como pagada sin validación automática o manual del comprobante Bre-B válido.
             </p>
           </div>
         )}
@@ -189,7 +222,7 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
               Política de Reembolsos
             </h2>
             <p>
-              Una vez acreditados los diamantes en el ID de jugador confirmado por el cliente, la recarga es irreversible y no admite devolución por tratarse de un bien digital de consumo inmediato.
+              Una vez acreditados los diamantes en el ID de jugador confirmado por el cliente o entregado el PIN digital, la operación es irreversible y no admite devolución por tratarse de un bien digital de consumo inmediato.
             </p>
             <p>
               Si el pago fue aprobado pero el despacho presenta falla técnica definitiva tras los reintentos automáticos y la revisión manual, el equipo procesará el reembolso total en COP al mismo medio origen en un plazo máximo de 48 horas hábiles.
@@ -212,16 +245,48 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
         )}
 
         {tab === 'contacto' && (
-          <div className="space-y-3">
+          <div className="space-y-5">
             <h2 className="font-display text-xl font-bold text-slate-950 dark:text-white">
-              Canales de Soporte Colombia
+              Canales Oficiales de Soporte Colombia
             </h2>
             <p>
-              Horario de verificación de pagos Bre-B y soporte técnico: todos los días de 8:00 a.m. a 11:00 p.m. hora Colombia (COT).
+              Horario de verificación manual de pagos Bre-B y soporte técnico: todos los días de 8:00 a.m. a 11:00 p.m. hora Colombia (COT). La verificación automática de comprobantes Bre-B opera 24/7.
             </p>
-            <p className="font-mono-num">
-              Correo soporte: soporte@booyahdrop.co · Llave Bre-B oficial: @CSO881
-            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="rounded-xl border border-orange-500/35 bg-orange-500/10 p-4 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-orange-600 dark:text-orange-400">
+                  <Mail className="h-4 w-4" />
+                  <span>Correo oficial de la plataforma</span>
+                </div>
+                <a
+                  href={`mailto:${OFFICIAL_SUPPORT_EMAIL}`}
+                  className="block font-mono-num text-base font-extrabold text-slate-950 dark:text-white hover:text-orange-500 break-all"
+                >
+                  {OFFICIAL_SUPPORT_EMAIL}
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyEmail()}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-orange-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-600 transition-colors"
+                >
+                  {copiedEmail ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedEmail ? 'Correo copiado' : 'Copiar correo'}
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 space-y-1.5">
+                <p className="text-xs font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                  Llave Bre-B oficial en Colombia
+                </p>
+                <p className="font-mono-num text-xl font-extrabold text-slate-950 dark:text-white">
+                  @CSO881
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  Incluye siempre tu mensaje aleatorio de verificación al realizar tu transferencia para acreditación automática.
+                </p>
+              </div>
+            </div>
           </div>
         )}
       </article>

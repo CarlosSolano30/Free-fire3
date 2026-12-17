@@ -16,6 +16,7 @@ export type AppRoute =
   | 'result'
   | 'about'
   | 'support'
+  | 'contact'
   | 'admin';
 
 interface LayoutChromeProps {
@@ -175,7 +176,13 @@ export function LayoutChrome({
                 BooyahDrop Colombia
               </p>
               <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                Recargas de Free Fire Colombia y LATAM · Pagos en COP con Bre-B · Entrega directa por ID
+                Recargas y Tarjetas Digitales · Pagos en COP con Bre-B · Contacto:{' '}
+                <a
+                  href="mailto:soporte@booyahdrop.com"
+                  className="font-mono-num font-semibold text-orange-500 hover:underline"
+                >
+                  soporte@booyahdrop.com
+                </a>
               </p>
             </div>
 
@@ -238,11 +245,19 @@ export function LayoutChrome({
               <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
                 Reglamento del Sorteo
               </button>
-              <button type="button" onClick={() => handleNav('support')} className="hover:text-orange-500 transition-colors">
+              <button type="button" onClick={() => handleNav('contact')} className="hover:text-orange-500 transition-colors font-semibold">
                 Contacto
               </button>
             </div>
-            <p>© {new Date().getFullYear()} BooyahDrop Colombia. Precios en pesos colombianos (COP).</p>
+            <p>
+              © {new Date().getFullYear()} BooyahDrop Colombia ·{' '}
+              <a
+                href="mailto:soporte@booyahdrop.com"
+                className="font-mono-num text-orange-500 hover:underline"
+              >
+                soporte@booyahdrop.com
+              </a>
+            </p>
           </div>
         </div>
       </footer>

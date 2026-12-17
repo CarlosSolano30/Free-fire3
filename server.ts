@@ -28,14 +28,18 @@ import {
 } from './server/auth.ts';
 import { askSupportBot, type ChatHistoryTurn } from './server/chatbot.ts';
 import {
+  checkpointDatabase,
   computeActualMarginPct,
   currentPeriodKey,
   db,
   ensureWallet,
   getAutoApproveSettings,
   getCentralOneMaskedKey,
+  getDefaultMarginPct,
+  getUsdCopRate,
   initDatabase,
   mergeGuestAccountToFirebaseUser,
+  recalculateCatalogPrices,
   recordAuditLog,
   saveCentralOneApiKey,
 } from './server/db.ts';
@@ -52,9 +56,11 @@ import {
   createAdminNotification,
   dispatchExternalNotification,
   getNotificationConfig,
+  registerLiveBoardSseClient,
   registerNotificationSseClient,
 } from './server/notifications.ts';
 import {
+  completeOrderManually,
   deliverOrderToProvider,
   type OrderRow,
   type ProductRow,
@@ -67,6 +73,10 @@ import {
   generateStaticBrebQr,
   verifyGatewayWebhook,
 } from './server/payments.ts';
+import {
+  analyzeBrebProofDocument,
+  generateRandomVerificationMessage,
+} from './server/proofAnalyzer.ts';
 import {
   claimAccumulatedRechargeReward,
   claimVipMilestone,
@@ -481,8 +491,8 @@ async function bootstrap() {
     const allowedSorts = new Set(['recommended', 'popular', 'price_asc', 'price_desc', 'name_asc']);
     const sort = allowedSorts.has(rawSort) ? rawSort : 'recommended';
 
-    const rawLimit = Number.parseInt(String(req.query.limit || '48'), 10);
-    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 120) : 48;
+    const rawLimit = Number.parseInt(String(req.query.limit || '60'), 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 240) : 60;
     const rawOffset = Number.parseInt(String(req.query.offset || '0'), 10);
     const offset = Number.isFinite(rawOffset) ? Math.max(rawOffset, 0) : 0;
 
@@ -606,13 +616,45 @@ async function bootstrap() {
         orderSql = `
           ORDER BY
             CASE
-              WHEN p.id LIKE 'ff-%' THEN 0
-              WHEN p.id LIKE 'c1-%' THEN 1
-              WHEN LOWER(COALESCE(p.brand, '')) = 'free fire' THEN 2
-              WHEN LOWER(p.region) IN ('colombia', 'latam') THEN 3
-              ELSE 4
+              WHEN LOWER(COALESCE(p.brand, 'Free Fire')) = 'free fire' THEN 0
+              WHEN LOWER(COALESCE(p.brand, '')) IN (
+                'mobile legends', 'pubg mobile', 'call of duty', 'valorant', 'roblox',
+                'steam', 'playstation', 'xbox', 'google play', 'netflix', 'spotify',
+                'brawl stars', 'genshin impact', 'blood strike', 'honor of kings',
+                'nintendo', 'razer gold', 'apple', 'amazon', 'fortnite', 'league of legends'
+              ) THEN 1
+              ELSE 2
             END ASC,
-            COALESCE(pop.sales_count, 0) DESC,
+            CASE
+              WHEN LOWER(COALESCE(p.brand, 'Free Fire')) = 'free fire' THEN 0
+              WHEN LOWER(COALESCE(p.brand, '')) = 'roblox' THEN 1
+              WHEN LOWER(COALESCE(p.brand, '')) = 'steam' THEN 2
+              WHEN LOWER(COALESCE(p.brand, '')) = 'google play' THEN 3
+              WHEN LOWER(COALESCE(p.brand, '')) = 'playstation' THEN 4
+              WHEN LOWER(COALESCE(p.brand, '')) = 'xbox' THEN 5
+              WHEN LOWER(COALESCE(p.brand, '')) = 'netflix' THEN 6
+              WHEN LOWER(COALESCE(p.brand, '')) = 'mobile legends' THEN 7
+              WHEN LOWER(COALESCE(p.brand, '')) = 'pubg mobile' THEN 8
+              WHEN LOWER(COALESCE(p.brand, '')) = 'valorant' THEN 9
+              WHEN LOWER(COALESCE(p.brand, '')) = 'call of duty' THEN 10
+              WHEN LOWER(COALESCE(p.brand, '')) = 'brawl stars' THEN 11
+              WHEN LOWER(COALESCE(p.brand, '')) = 'genshin impact' THEN 12
+              WHEN LOWER(COALESCE(p.brand, '')) = 'blood strike' THEN 13
+              ELSE 50
+            END ASC,
+            LOWER(COALESCE(p.brand, 'Otros')) ASC,
+            CASE
+              WHEN LOWER(p.region) = 'colombia' THEN 0
+              WHEN LOWER(p.region) = 'latam' THEN 1
+              WHEN LOWER(p.region) = 'global' THEN 2
+              WHEN LOWER(p.region) = 'usa' THEN 3
+              WHEN LOWER(p.region) = 'brasil' THEN 4
+              WHEN LOWER(p.region) = 'méxico' THEN 5
+              WHEN LOWER(p.region) = 'europa' THEN 6
+              ELSE 7
+            END ASC,
+            p.region ASC,
+            CASE WHEN p.id LIKE 'ff-%' THEN 0 WHEN p.id LIKE 'c1-%' THEN 1 ELSE 2 END ASC,
             p.precio_venta_cop ASC,
             p.nombre ASC
         `;
@@ -723,28 +765,42 @@ async function bootstrap() {
     }
     const facetScopeWhere = facetScopeConditions.join(' AND ');
 
+    const brandScopeConditions = [...facetScopeConditions];
+    const brandScopeParams = [...facetScopeParams];
+    if (region && region !== 'Todas') {
+      brandScopeConditions.push(`LOWER(p.region) = LOWER(?)`);
+      brandScopeParams.push(region);
+    }
+
     const brandRows = db
       .prepare(
         `SELECT COALESCE(NULLIF(p.brand, ''), 'Otros') as brand,
                 COALESCE(p.product_type, 'game_topup') as product_type,
                 COUNT(*) as count
          FROM products p
-         WHERE ${facetScopeWhere}
+         WHERE ${brandScopeConditions.join(' AND ')}
          GROUP BY COALESCE(NULLIF(p.brand, ''), 'Otros'), COALESCE(p.product_type, 'game_topup')
          ORDER BY CASE WHEN LOWER(COALESCE(p.brand, '')) = 'free fire' THEN 0 ELSE 1 END ASC, count DESC, brand ASC`
       )
-      .all(...facetScopeParams) as Array<{ brand: string; product_type: string; count: number }>;
+      .all(...brandScopeParams) as Array<{ brand: string; product_type: string; count: number }>;
+
+    const regionScopeConditions = [...facetScopeConditions];
+    const regionScopeParams = [...facetScopeParams];
+    if (brand && brand !== 'Todas') {
+      regionScopeConditions.push(`LOWER(COALESCE(p.brand, 'Free Fire')) = LOWER(?)`);
+      regionScopeParams.push(brand);
+    }
 
     const regionRows = db
       .prepare(
         `SELECT p.region, COUNT(*) as count
          FROM products p
-         WHERE ${facetScopeWhere}
+         WHERE ${regionScopeConditions.join(' AND ')}
          GROUP BY p.region
-         ORDER BY CASE WHEN LOWER(p.region) = 'colombia' THEN 0 WHEN LOWER(p.region) = 'latam' THEN 1 WHEN LOWER(p.region) = 'global' THEN 2 WHEN LOWER(p.region) = 'usa' THEN 3 WHEN LOWER(p.region) = 'europa' THEN 4 ELSE 5 END ASC, count DESC, p.region ASC
-         LIMIT 20`
+         ORDER BY CASE WHEN LOWER(p.region) = 'colombia' THEN 0 WHEN LOWER(p.region) = 'latam' THEN 1 WHEN LOWER(p.region) = 'global' THEN 2 WHEN LOWER(p.region) = 'usa' THEN 3 WHEN LOWER(p.region) = 'brasil' THEN 4 WHEN LOWER(p.region) = 'méxico' THEN 5 WHEN LOWER(p.region) = 'europa' THEN 6 ELSE 7 END ASC, count DESC, p.region ASC
+         LIMIT 80`
       )
-      .all(...facetScopeParams) as Array<{ region: string; count: number }>;
+      .all(...regionScopeParams) as Array<{ region: string; count: number }>;
 
     const brebSetting = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
       | { value: string }
@@ -780,6 +836,7 @@ async function bootstrap() {
 
   // Ticker real de últimas entregas completadas (enmascarado por privacidad)
   app.get('/api/recent-deliveries', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const rows = db
       .prepare(
         `SELECT o.order_ref, o.nick_verificado, o.origen, o.updated_at, p.nombre, p.region, p.diamantes
@@ -815,21 +872,22 @@ async function bootstrap() {
     res.json({ deliveries: masked });
   });
 
-  // Ranking público en vivo de recargas dentro del juego (actualizado automáticamente con cada entrega)
+  // Ranking público en vivo de recargas (actualizado automáticamente con cada entrega completada)
   app.get('/api/rankings/top-recharges', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const rows = db
       .prepare(
         `SELECT o.player_id,
                 MAX(o.nick_verificado) as nick,
+                MAX(COALESCE(p.brand, 'Free Fire')) as brand,
                 COUNT(*) as total_recargas,
                 COALESCE(SUM(p.diamantes), 0) as total_diamantes,
                 MAX(o.updated_at) as ultima_recarga
          FROM orders o
          JOIN products p ON p.id = o.product_id
          WHERE o.estado = 'completed'
-           AND COALESCE(p.requires_target, 1) = 1
-           AND LOWER(COALESCE(p.brand, 'Free Fire')) = 'free fire'
-           AND o.player_id GLOB '[0-9]*'
+           AND TRIM(COALESCE(o.player_id, '')) != ''
+           AND UPPER(o.player_id) != 'GIFTCARD'
          GROUP BY o.player_id
          ORDER BY total_diamantes DESC, total_recargas DESC, ultima_recarga DESC
          LIMIT 10`
@@ -837,6 +895,7 @@ async function bootstrap() {
       .all() as Array<{
       player_id: string;
       nick: string;
+      brand: string;
       total_recargas: number;
       total_diamantes: number;
       ultima_recarga: string;
@@ -846,12 +905,10 @@ async function bootstrap() {
       .prepare(
         `SELECT COUNT(*) as total_orders,
                 COALESCE(SUM(p.diamantes), 0) as total_diamonds,
-                COUNT(DISTINCT o.player_id) as unique_players
+                COUNT(DISTINCT CASE WHEN TRIM(COALESCE(o.player_id, '')) != '' AND UPPER(o.player_id) != 'GIFTCARD' THEN o.player_id ELSE o.user_id END) as unique_players
          FROM orders o
          JOIN products p ON p.id = o.product_id
-         WHERE o.estado = 'completed'
-           AND COALESCE(p.requires_target, 1) = 1
-           AND LOWER(COALESCE(p.brand, 'Free Fire')) = 'free fire'`
+         WHERE o.estado = 'completed'`
       )
       .get() as { total_orders: number; total_diamonds: number; unique_players: number };
 
@@ -862,6 +919,7 @@ async function bootstrap() {
         r.player_id.length > 6
           ? `${r.player_id.slice(0, 3)}***${r.player_id.slice(-3)}`
           : `${r.player_id.slice(0, 2)}***`,
+      brand: r.brand,
       totalRecargas: r.total_recargas,
       totalDiamantes: r.total_diamantes,
       ultimaRecarga: r.ultima_recarga,
@@ -876,6 +934,24 @@ async function bootstrap() {
       },
       updatedAt: new Date().toISOString(),
     });
+  });
+
+  // Stream SSE público para sincronizar en vivo la tabla y ticker tras cada recarga completada
+  app.get('/api/live-board/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    registerLiveBoardSseClient(res);
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(`: ping\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+      }
+    }, 25000);
+    req.on('close', () => clearInterval(heartbeat));
   });
 
   // Chatbot de ayuda IA (Gemini server-side)
@@ -1098,11 +1174,12 @@ async function bootstrap() {
 
     const finalMontoCop =
       discountPct > 0
-        ? Math.max(1000, Math.round((product.precio_venta_cop * (1 - discountPct / 100)) / 1000) * 1000)
+        ? Math.max(1000, Math.round((product.precio_venta_cop * (1 - discountPct / 100)) / 100) * 100)
         : product.precio_venta_cop;
 
     const orderId = ulid();
     const orderRef = `BD-${ulid()}`;
+    const verificationMessage = generateRandomVerificationMessage();
     const now = new Date().toISOString();
     const initialState = method === 'breb_manual' ? 'pending_verification' : 'pending_payment';
 
@@ -1110,8 +1187,8 @@ async function bootstrap() {
       `INSERT INTO orders (
         id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop,
         metodo_pago, origen, estado, customer_email, customer_whatsapp, client_ip,
-        target_payload, discount_pct, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?, ?)`
+        target_payload, verification_message, discount_pct, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       orderId,
       orderRef,
@@ -1126,6 +1203,7 @@ async function bootstrap() {
       whatsapp,
       ip,
       serializedTargetPayload,
+      verificationMessage,
       discountPct,
       now,
       now
@@ -1140,7 +1218,7 @@ async function bootstrap() {
     createAdminNotification({
       tipo: 'new_order',
       titulo: `Nuevo pedido Bre-B (${formatCopSimple(finalMontoCop)})`,
-      mensaje: `${cleanNick} (${cleanPlayerId}) solicitó ${product.nombre}.`,
+      mensaje: `${cleanNick} (${cleanPlayerId}) solicitó ${product.nombre} · Mensaje clave: ${verificationMessage}.`,
       orderRef,
       montoCop: finalMontoCop,
     });
@@ -1157,6 +1235,7 @@ async function bootstrap() {
         key: brebKeyRow?.value || '@CSO881',
         qrDataUrl,
         amountCop: finalMontoCop,
+        verificationMessage,
         expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
       },
     });
@@ -1189,7 +1268,7 @@ async function bootstrap() {
     const rows = db
       .prepare(
         `SELECT o.order_ref, o.player_id, o.nick_verificado, o.monto_cop, o.metodo_pago, o.origen, o.estado,
-                o.provider_order_id, o.delivered_codes, o.created_at, o.updated_at,
+                o.provider_order_id, o.delivered_codes, o.verification_message, o.proof_analysis, o.created_at, o.updated_at,
                 p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand
          FROM orders o
          JOIN products p ON p.id = o.product_id
@@ -1208,7 +1287,15 @@ async function bootstrap() {
           codes = null;
         }
       }
-      return { ...r, delivered_codes: codes };
+      let analysis: unknown = null;
+      if (typeof r.proof_analysis === 'string' && r.proof_analysis) {
+        try {
+          analysis = JSON.parse(r.proof_analysis);
+        } catch {
+          analysis = null;
+        }
+      }
+      return { ...r, delivered_codes: codes, proof_analysis: analysis };
     });
 
     res.json({ orders: parsedRows });
@@ -1220,7 +1307,7 @@ async function bootstrap() {
       .prepare(
         `SELECT o.order_ref, o.player_id, o.nick_verificado, o.product_id, o.monto_cop, o.metodo_pago,
                 o.origen, o.estado, o.payment_id, o.comprobante_url, o.fallback_doc_or_phone,
-                o.provider_order_id, o.delivered_codes, o.discount_pct, o.created_at, o.updated_at,
+                o.provider_order_id, o.delivered_codes, o.verification_message, o.proof_analysis, o.discount_pct, o.created_at, o.updated_at,
                 p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand, p.requires_target
          FROM orders o
          JOIN products p ON p.id = o.product_id
@@ -1250,6 +1337,15 @@ async function bootstrap() {
       }
     }
 
+    let parsedAnalysis: unknown = null;
+    if (typeof order.proof_analysis === 'string' && order.proof_analysis) {
+      try {
+        parsedAnalysis = JSON.parse(order.proof_analysis);
+      } catch {
+        parsedAnalysis = null;
+      }
+    }
+
     let extra: Record<string, unknown> = {};
     if (order.metodo_pago === 'breb_manual' && order.estado === 'pending_verification') {
       const brebKeyRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
@@ -1257,6 +1353,7 @@ async function bootstrap() {
         | undefined;
       extra = {
         brebKey: brebKeyRow?.value || '@CSO881',
+        verificationMessage: order.verification_message || null,
         qrDataUrl: await generateStaticBrebQr(order.monto_cop, order.order_ref),
       };
     }
@@ -1265,6 +1362,7 @@ async function bootstrap() {
       order: {
         ...order,
         delivered_codes: parsedCodes,
+        proof_analysis: parsedAnalysis,
       },
       ...extra,
     });
@@ -1331,7 +1429,40 @@ async function bootstrap() {
       });
 
       const autoCfg = getAutoApproveSettings();
-      if (autoCfg.enabled && order.monto_cop <= autoCfg.maxCop) {
+      const brebKeyRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
+        | { value: string }
+        | undefined;
+      const expectedBrebKey = brebKeyRow?.value || '@CSO881';
+      const expectedMessage = order.verification_message || order.order_ref;
+
+      const analysis = await analyzeBrebProofDocument({
+        filePath: req.file.path,
+        mimeType: req.file.mimetype,
+        expectedAmountCop: order.monto_cop,
+        expectedMessage,
+        expectedBrebKey,
+      });
+
+      db.prepare(`UPDATE orders SET proof_analysis = ?, updated_at = ? WHERE id = ?`).run(
+        JSON.stringify(analysis),
+        new Date().toISOString(),
+        order.id
+      );
+
+      recordAuditLog(order.user_id, 'proof_analyzed', 'orders', {
+        orderRef,
+        expectedMessage,
+        expectedAmountCop: order.monto_cop,
+        matched: analysis.matched,
+        amountMatched: analysis.amountMatched,
+        messageMatched: analysis.messageMatched,
+        detectedAmountCop: analysis.detectedAmountCop,
+        detectedMessage: analysis.detectedMessage,
+        confidence: analysis.confidence,
+        reason: analysis.reason,
+      });
+
+      if (autoCfg.enabled && order.monto_cop <= autoCfg.maxCop && analysis.matched) {
         db.prepare(`UPDATE orders SET estado = 'paid', updated_at = ? WHERE id = ?`).run(
           new Date().toISOString(),
           order.id
@@ -1339,18 +1470,19 @@ async function bootstrap() {
         recordAuditLog(order.user_id, 'auto_approve_breb_proof', 'orders', {
           orderRef,
           montoCop: order.monto_cop,
+          verificationMessage: expectedMessage,
           maxAutoCop: autoCfg.maxCop,
         });
 
-        const delivery = await deliverOrderToProvider(orderRef, 'auto-delivery');
+        const delivery = await deliverOrderToProvider(orderRef, 'auto-ai-verified');
         createAdminNotification({
           tipo: delivery.ok ? 'auto_delivered' : 'proof_uploaded',
           titulo: delivery.ok
-            ? `Auto-entrega completada (${formatCopSimple(order.monto_cop)})`
-            : `Auto-entrega requiere revisión (${orderRef})`,
+            ? `Auto-entrega aprobada por análisis (${formatCopSimple(order.monto_cop)})`
+            : `Pago validado · entrega requiere revisión (${orderRef})`,
           mensaje: delivery.ok
-            ? `${order.nick_verificado} (${order.player_id}) recibió su pedido automáticamente tras subir comprobante.`
-            : `${order.nick_verificado} subió comprobante para ${orderRef}: ${delivery.error || 'revisar en panel'}.`,
+            ? `${order.nick_verificado} (${order.player_id}) envió comprobante con mensaje ${expectedMessage} coincidente y recibió su pedido automáticamente.`
+            : `${order.nick_verificado} validó ${expectedMessage} en ${orderRef}: ${delivery.error || 'revisar despacho'}.`,
           orderRef,
           montoCop: order.monto_cop,
         });
@@ -1358,19 +1490,20 @@ async function bootstrap() {
         return res.json({
           ok: true,
           autoApproved: true,
+          analysis,
           estado: delivery.estado,
           providerOrderId: delivery.providerOrderId ?? null,
           deliveredCodes: delivery.deliveredCodes ?? null,
           message: delivery.ok
-            ? 'Comprobante verificado y acreditación completada automáticamente.'
-            : delivery.error || 'Comprobante recibido; orden enviada a revisión manual.',
+            ? `¡Pago verificado automáticamente! Coinciden el monto (${formatCopSimple(order.monto_cop)}) y tu mensaje (${expectedMessage}).`
+            : delivery.error || 'Pago verificado automáticamente; despacho en revisión técnica.',
         });
       }
 
       createAdminNotification({
         tipo: 'proof_uploaded',
-        titulo: `Comprobante Bre-B listo para aprobar`,
-        mensaje: `${order.nick_verificado} (${order.player_id}) subió comprobante para ${orderRef} (${formatCopSimple(order.monto_cop)}).`,
+        titulo: `Comprobante Bre-B para revisar (${orderRef})`,
+        mensaje: `${order.nick_verificado} (${order.player_id}) · Esperado: ${formatCopSimple(order.monto_cop)} / ${expectedMessage}. Análisis: ${analysis.reason}`,
         orderRef,
         montoCop: order.monto_cop,
       });
@@ -1378,8 +1511,9 @@ async function bootstrap() {
       res.json({
         ok: true,
         autoApproved: false,
+        analysis,
         estado: 'pending_verification',
-        message: 'Comprobante recibido. Quedó en verificación manual por el equipo.',
+        message: analysis.reason,
       });
     });
   });
@@ -2290,6 +2424,13 @@ async function bootstrap() {
     res.json(delivery);
   });
 
+  app.post('/api/admin/orders/:orderRef/complete-manual', requireAdmin, async (req, res) => {
+    const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
+    const codes = Array.isArray(req.body?.deliveredCodes) ? req.body.deliveredCodes : undefined;
+    const result = await completeOrderManually(req.params.orderRef, actor, codes);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
   app.post('/api/admin/orders/:orderRef/refund', requireAdmin, (req, res) => {
     const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
     const order = db.prepare(`SELECT * FROM orders WHERE order_ref = ?`).get(req.params.orderRef) as
@@ -2315,7 +2456,7 @@ async function bootstrap() {
     if (!Number.isFinite(newPriceRaw) || newPriceRaw < 1000) {
       return res.status(400).json({ error: 'Precio COP inválido.' });
     }
-    const roundedCop = Math.round(newPriceRaw / 500) * 500;
+    const roundedCop = Math.round(newPriceRaw / 100) * 100;
     const nextMargin = computeActualMarginPct(product.costo_proveedor_cop, roundedCop);
     // Regla de negocio: si el margen cae bajo 12%, el producto se inactiva solo (salvo reactivación explícita del admin)
     const nextActive = nextMargin < 12 ? 0 : req.body?.activo !== undefined ? (req.body.activo ? 1 : 0) : 1;
@@ -2348,7 +2489,7 @@ async function bootstrap() {
 
   app.post('/api/admin/settings', requireAdmin, (req, res) => {
     const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
-    const { paymentGateway, pausadoManual, topePctVentas, usdCopRate, autoApproveBreb, autoApproveMaxCop } = req.body || {};
+    const { paymentGateway, pausadoManual, topePctVentas, usdCopRate, defaultMarginPct, autoApproveBreb, autoApproveMaxCop } = req.body || {};
     const now = new Date().toISOString();
 
     const upsertSetting = db.prepare(
@@ -2356,17 +2497,28 @@ async function bootstrap() {
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
     );
 
+    let shouldRecalculate = false;
     if (paymentGateway && ['wompi', 'bold'].includes(paymentGateway)) {
       upsertSetting.run('payment_gateway', paymentGateway, now);
     }
     if (usdCopRate && Number(usdCopRate) >= 2000) {
       upsertSetting.run('usd_cop_rate', String(Math.round(Number(usdCopRate))), now);
+      shouldRecalculate = true;
+    }
+    if (defaultMarginPct !== undefined && Number(defaultMarginPct) >= 12 && Number(defaultMarginPct) <= 100) {
+      upsertSetting.run('default_margin_pct', String(Math.round(Number(defaultMarginPct))), now);
+      shouldRecalculate = true;
     }
     if (typeof autoApproveBreb === 'boolean') {
       upsertSetting.run('auto_approve_breb', autoApproveBreb ? '1' : '0', now);
     }
     if (autoApproveMaxCop !== undefined && Number(autoApproveMaxCop) >= 1000) {
       upsertSetting.run('auto_approve_max_cop', String(Math.round(Number(autoApproveMaxCop))), now);
+    }
+
+    let recalculatedCount = 0;
+    if (shouldRecalculate) {
+      recalculatedCount = recalculateCatalogPrices(getUsdCopRate(), getDefaultMarginPct()).updated;
     }
 
     const periodo = currentPeriodKey();
@@ -2383,8 +2535,16 @@ async function bootstrap() {
       );
     }
 
-    recordAuditLog(actor, 'update_settings', 'app_settings', req.body || {});
-    res.json({ ok: true, budget: getBudgetStatus(), autoApprove: getAutoApproveSettings() });
+    recordAuditLog(actor, 'update_settings', 'app_settings', {
+      ...(req.body || {}),
+      recalculatedCount,
+    });
+    res.json({
+      ok: true,
+      recalculatedCount,
+      budget: getBudgetStatus(),
+      autoApprove: getAutoApproveSettings(),
+    });
   });
 
   app.post('/api/admin/raffle/draw', requireAdmin, (req, res) => {
@@ -2459,6 +2619,13 @@ async function bootstrap() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`BooyahDrop server listening on http://0.0.0.0:${PORT}`);
   });
+
+  const handleShutdown = () => {
+    checkpointDatabase('TRUNCATE');
+    process.exit(0);
+  };
+  process.once('SIGINT', handleShutdown);
+  process.once('SIGTERM', handleShutdown);
 }
 
 bootstrap();

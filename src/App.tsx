@@ -23,7 +23,7 @@ import { SupportLegalView } from './components/SupportLegal';
 import { VipLoyaltyView } from './components/VipLoyaltyView';
 import { AdminPanel } from './components/AdminPanel';
 
-const PAGE_SIZE = 48;
+const PAGE_SIZE = 60;
 
 export default function App() {
   const [route, setRoute] = useState<AppRoute>('home');
@@ -62,7 +62,13 @@ export default function App() {
   const [activePayment, setActivePayment] = useState<{
     order: OrderDetail;
     mode: 'B';
-    breb?: { key: string; qrDataUrl: string; amountCop: number; expiresAt: string };
+    breb?: {
+      key: string;
+      qrDataUrl: string;
+      amountCop: number;
+      verificationMessage?: string;
+      expiresAt: string;
+    };
   } | null>(null);
   const [resultOrderRef, setResultOrderRef] = useState<string | null>(null);
 
@@ -217,17 +223,31 @@ export default function App() {
   }, [catalogFilters, catalogTotal, fetchCatalogPage, loadingMoreCatalog, products.length]);
 
   useEffect(() => {
+    if (route === 'home' && authReady) {
+      void refreshLiveFeeds();
+    }
     const intervalMs = route === 'home' ? 6000 : 12000;
     const interval = setInterval(() => {
       void refreshLiveFeeds();
     }, intervalMs);
     const onFocus = () => void refreshLiveFeeds();
     window.addEventListener('focus', onFocus);
+
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource('/api/live-board/stream');
+      es.addEventListener('live_board_update', () => {
+        void refreshLiveFeeds();
+        void refreshVipAndDiscounts();
+      });
+    }
+
     return () => {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
+      if (es) es.close();
     };
-  }, [refreshLiveFeeds, route]);
+  }, [authReady, refreshLiveFeeds, refreshVipAndDiscounts, route]);
 
   const navigate = (next: AppRoute) => {
     setRoute(next);
@@ -352,11 +372,23 @@ export default function App() {
           <OrdersAndResultView
             initialOrderRef={route === 'result' ? resultOrderRef : null}
             onGoCatalog={() => navigate('home')}
+            onOrderCompleted={() => {
+              void refreshLiveFeeds();
+              void refreshVipAndDiscounts();
+            }}
           />
         )}
 
-        {(route === 'support' || route === 'about') && (
-          <SupportLegalView initialTab={route === 'about' ? 'sobre_nosotros' : 'faq'} />
+        {(route === 'support' || route === 'about' || route === 'contact') && (
+          <SupportLegalView
+            initialTab={
+              route === 'about'
+                ? 'sobre_nosotros'
+                : route === 'contact'
+                ? 'contacto'
+                : 'faq'
+            }
+          />
         )}
 
         {route === 'admin' && (

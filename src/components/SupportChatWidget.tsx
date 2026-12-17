@@ -26,7 +26,7 @@ export function SupportChatWidget() {
     {
       id: 'welcome',
       role: 'model',
-      text: '¡Hola! Soy el asistente de BooyahDrop. Pregúntame sobre pagos por Bre-B (@CSO881), precios en COP, Fichas o escríbeme tu ID de Free Fire o código BD-... para consultar tu orden al instante.',
+      text: '¡Hola! Soy el asistente de BooyahDrop. Pregúntame sobre pagos por Bre-B (@CSO881), precios en COP, Fichas o escríbeme tu ID o código BD-... para consultar tu orden. Soporte directo: soporte@booyahdrop.com.',
     },
   ]);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -75,7 +75,7 @@ export function SupportChatWidget() {
           role: 'model',
           text:
             res.data.error ||
-            'No pude responder en este momento. Intenta de nuevo o escribe a soporte@booyahdrop.co.',
+            'No pude responder en este momento. Intenta de nuevo o escribe a soporte@booyahdrop.com.',
           isError: true,
         },
       ]);

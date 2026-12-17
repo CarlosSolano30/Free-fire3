@@ -142,6 +142,25 @@ export async function askSupportBot(params: {
     };
   }
 
+  // 2b. Preguntas específicas sobre correo o contacto oficial
+  if (
+    clean.includes('correo') ||
+    clean.includes('email') ||
+    clean.includes('gmail') ||
+    clean.includes('contacto') ||
+    clean.includes('atencion') ||
+    clean.includes('comunicar')
+  ) {
+    return {
+      ok: true,
+      status: 200,
+      reply:
+        `El correo oficial de BooyahDrop Colombia es soporte@booyahdrop.com.\n` +
+        `• Horario de atención humana: todos los días de 8:00 a.m. a 11:00 p.m. hora Colombia (COT).\n` +
+        `• Pagos oficiales: solo por Bre-B a la llave ${brebKey}.`,
+    };
+  }
+
   // 3. Preguntas sobre pago Bre-B / Nequi / Daviplata / Bancolombia / comprobante
   if (
     clean.includes('bre-b') ||
@@ -161,8 +180,9 @@ export async function askSupportBot(params: {
       reply:
         `Solo aceptamos pago directo por Bre-B a la llave oficial ${brebKey} (desde Nequi, Bancolombia, Daviplata o cualquier banco en Colombia):\n` +
         `1. Elige tu juego o tarjeta de regalo y confirma tu ID de cuenta (si aplica).\n` +
-        `2. Escanea el QR Bre-B o transfiere el monto exacto en COP a ${brebKey}.\n` +
-        `3. Sube la captura o PDF del comprobante (máx. 5 MB): el sistema verifica el archivo y acredita automáticamente al instante.`,
+        `2. Escanea el QR Bre-B o transfiere el monto exacto en COP a ${brebKey} colocando en la nota el mensaje aleatorio de verificación asignado a tu orden.\n` +
+        `3. Sube la captura o PDF del comprobante (máx. 5 MB): la página analiza el monto y el mensaje aleatorio y, si coinciden, acepta y acredita tu pedido automáticamente al instante.\n` +
+        `¿Tienes algún inconveniente con tu pago? Escríbenos a soporte@booyahdrop.com.`,
     };
   }
 
@@ -315,7 +335,7 @@ export async function askSupportBot(params: {
         `• Precios de paquetes en COP\n` +
         `• Consultar tu orden (escríbeme tu ID de Free Fire o código BD-...)\n` +
         `• Dudas sobre Fichas, canjes y tu cuenta por ID\n` +
-        `Soporte directo: soporte@booyahdrop.co (8:00 a.m. – 11:00 p.m. COT).`,
+        `Soporte directo: soporte@booyahdrop.com (8:00 a.m. – 11:00 p.m. COT).`,
     };
   }
 
@@ -324,6 +344,6 @@ export async function askSupportBot(params: {
     status: 200,
     reply:
       `Puedo ayudarte con pagos Bre-B (${brebKey}), precios en COP, Fichas/canjes, tu cuenta por ID o revisar una orden si me envías tu ID de Free Fire o código BD-....\n` +
-      `Si necesitas atención humana adicional, escríbenos a soporte@booyahdrop.co (8:00 a.m. a 11:00 p.m. hora Colombia).`,
+      `Si necesitas atención humana adicional, escríbenos a soporte@booyahdrop.com (8:00 a.m. a 11:00 p.m. hora Colombia).`,
   };
 }

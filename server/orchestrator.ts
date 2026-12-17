@@ -10,12 +10,14 @@ import {
 import {
   appendCoinsLedger,
   calculateSellingPriceCop,
+  checkpointDatabase,
   computeActualMarginPct,
   db,
   getDefaultMarginPct,
   getUsdCopRate,
   recordAuditLog,
 } from './db.ts';
+import { broadcastLiveBoardUpdate } from './notifications.ts';
 import { getUserVipStats } from './vip.ts';
 
 export interface ProductRow {
@@ -63,6 +65,8 @@ export interface OrderRow {
   delivered_codes?: string | null;
   target_payload?: string | null;
   proof_hash?: string | null;
+  verification_message?: string | null;
+  proof_analysis?: string | null;
   discount_pct: number;
   created_at: string;
   updated_at: string;
@@ -351,7 +355,26 @@ export async function deliverOrderToProvider(
     `UPDATE orders SET estado = 'completed', provider_order_id = ?, delivered_codes = ?, updated_at = ? WHERE id = ?`
   ).run(providerOrderId, serializedCodes, completedAt, order.id);
 
-  // 4. Si es compra en COP, acreditar Fichas (con multiplicador VIP), Tickets de Sorteo y Misiones
+  applyPostDeliveryRewards(order, product, completedAt, actor, 'centralone', providerOrderId, deliveredCodes.length);
+
+  return {
+    ok: true,
+    estado: 'completed',
+    providerOrderId,
+    deliveredCodes,
+  };
+}
+
+function applyPostDeliveryRewards(
+  order: OrderRow,
+  product: ProductRow,
+  completedAt: string,
+  actor: string,
+  providerLabel: string,
+  providerOrderId: string,
+  codesCount: number
+) {
+  // Si es compra en COP, acreditar Fichas (con multiplicador VIP), Tickets de Sorteo y Misiones
   if (order.origen === 'compra' && order.monto_cop > 0) {
     const vipTier = getUserVipStats(order.user_id).currentTier;
     const baseCoins = Math.max(10, Math.floor(order.monto_cop / 1000) * 2);
@@ -400,20 +423,102 @@ export async function deliverOrderToProvider(
     }
   }
 
-  recordAuditLog(actor, 'order_delivered', 'orders', {
-    orderRef,
-    provider: 'centralone',
+  recordAuditLog(actor, providerLabel === 'manual' ? 'order_completed_manually' : 'order_delivered', 'orders', {
+    orderRef: order.order_ref,
+    provider: providerLabel,
     providerOrderId,
-    codesCount: deliveredCodes.length,
+    codesCount,
     origen: order.origen,
     playerId: order.player_id,
   });
+
+  checkpointDatabase('PASSIVE');
+  broadcastLiveBoardUpdate({
+    orderRef: order.order_ref,
+    playerId: order.player_id,
+    diamantes: product.diamantes,
+    origen: order.origen,
+    completedAt,
+  });
+}
+
+/**
+ * Permite al administrador marcar como entregada manualmente una orden que quedó en
+ * pending_verification / manual_review / failed, acreditando Fichas, tickets y actualizando la tabla en vivo.
+ */
+export async function completeOrderManually(
+  orderRef: string,
+  actor = 'admin',
+  deliveredCodes?: string[]
+): Promise<{
+  ok: boolean;
+  estado: string;
+  providerOrderId?: string | null;
+  alreadyDelivered?: boolean;
+  error?: string;
+}> {
+  const completedAt = new Date().toISOString();
+  const cleanCodes = Array.isArray(deliveredCodes)
+    ? deliveredCodes.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+
+  let order: OrderRow | undefined;
+  let product: ProductRow | undefined;
+  let providerOrderId = '';
+
+  const tx = db.prepare('BEGIN IMMEDIATE');
+  tx.run();
+  try {
+    order = db.prepare(`SELECT * FROM orders WHERE order_ref = ?`).get(orderRef) as OrderRow | undefined;
+    if (!order) {
+      db.exec('ROLLBACK');
+      return { ok: false, estado: 'not_found', error: 'Orden no encontrada.' };
+    }
+    if (order.estado === 'completed') {
+      db.exec('COMMIT');
+      return {
+        ok: true,
+        estado: 'completed',
+        providerOrderId: order.provider_order_id,
+        alreadyDelivered: true,
+      };
+    }
+    if (order.estado === 'refunded') {
+      db.exec('ROLLBACK');
+      return { ok: false, estado: 'refunded', error: 'No se puede completar una orden reembolsada.' };
+    }
+
+    product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(order.product_id) as
+      | ProductRow
+      | undefined;
+    if (!product) {
+      db.exec('ROLLBACK');
+      return { ok: false, estado: 'failed', error: 'Producto no encontrado.' };
+    }
+
+    providerOrderId = order.provider_order_id || `MANUAL-${order.order_ref.slice(-8)}`;
+    const serializedCodes = cleanCodes.length > 0 ? JSON.stringify(cleanCodes) : order.delivered_codes || null;
+
+    db.prepare(
+      `UPDATE orders SET estado = 'completed', provider_order_id = ?, delivered_codes = ?, updated_at = ? WHERE id = ?`
+    ).run(providerOrderId, serializedCodes, completedAt, order.id);
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    return {
+      ok: false,
+      estado: 'failed',
+      error: err instanceof Error ? err.message : 'No se pudo completar la orden manualmente.',
+    };
+  }
+
+  applyPostDeliveryRewards(order, product, completedAt, actor, 'manual', providerOrderId, cleanCodes.length);
 
   return {
     ok: true,
     estado: 'completed',
     providerOrderId,
-    deliveredCodes,
   };
 }
 
@@ -678,7 +783,7 @@ export async function syncCatalogFromCentralOne(actor = 'cron'): Promise<{
 
       const newCostCop = Math.max(100, Math.round(usd * rate));
       const locked = existing?.custom_price_locked === 1;
-      const rawSell = Math.max(1000, Math.ceil((newCostCop * (1 + defaultMargin / 100)) / 1000) * 1000);
+      const rawSell = calculateSellingPriceCop(newCostCop, defaultMargin);
       const nextSellCop = locked ? existing!.precio_venta_cop : rawSell;
       const actualMargin = computeActualMarginPct(newCostCop, nextSellCop);
       const shouldBeActive =

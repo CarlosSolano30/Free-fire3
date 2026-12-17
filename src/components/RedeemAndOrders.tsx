@@ -245,9 +245,10 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
 interface OrderResultProps {
   initialOrderRef?: string | null;
   onGoCatalog: () => void;
+  onOrderCompleted?: () => void;
 }
 
-export function OrdersAndResultView({ initialOrderRef, onGoCatalog }: OrderResultProps) {
+export function OrdersAndResultView({ initialOrderRef, onGoCatalog, onOrderCompleted }: OrderResultProps) {
   const { authReady, authVersion, isAuthenticated, profile } = useAuth();
   const { showToast } = useToast();
   const [lookupInput, setLookupInput] = useState(initialOrderRef || '');
@@ -360,7 +361,8 @@ export function OrdersAndResultView({ initialOrderRef, onGoCatalog }: OrderResul
     celebratedRefsRef.current.add(selectedOrder.order_ref);
     fireDeliveryConfetti();
     playRechargeSuccessSound();
-  }, [selectedOrder]);
+    onOrderCompleted?.();
+  }, [selectedOrder, onOrderCompleted]);
 
   useEffect(() => {
     if (!selectedOrder) return;

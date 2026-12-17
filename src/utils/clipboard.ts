@@ -46,6 +46,9 @@ export function buildPaymentProofSummary(
     `Estado: ${order.estado}`,
   ];
 
+  if (order.verification_message) {
+    lines.push(`Mensaje verificación: ${order.verification_message}`);
+  }
   if (order.provider_order_id) {
     lines.push(`Despacho: ${order.provider_order_id}`);
   }

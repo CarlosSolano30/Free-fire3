@@ -540,9 +540,11 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
                   </span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                  {isPending
+                  {order.estado === 'pending_verification' && order.proof_analysis?.reason
+                    ? order.proof_analysis.reason
+                    : isPending
                     ? 'Esta pantalla se actualiza sola cada 4 segundos y emitirá tu recibo al acreditarse los diamantes.'
-                    : 'Si necesitas ayuda con esta referencia, consúltala en el chat de Ayuda o escribe a soporte@booyahdrop.co.'}
+                    : 'Si necesitas ayuda con esta referencia, consúltala en el chat de Ayuda o escribe a soporte@booyahdrop.com.'}
                 </p>
               </div>
             </div>
@@ -636,6 +638,11 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
                   )}
                 </button>
               </div>
+              {order.verification_message && (
+                <p className="mt-1 font-mono-num text-[11px] text-orange-600 dark:text-orange-300">
+                  Msg: {order.verification_message}
+                </p>
+              )}
             </div>
             <div>
               <p className="text-slate-500">Paquete</p>

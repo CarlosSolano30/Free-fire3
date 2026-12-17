@@ -78,6 +78,7 @@ export interface RechargeRankingItem {
   rank: number;
   nick: string;
   playerIdMasked: string;
+  brand?: string;
   totalRecargas: number;
   totalDiamantes: number;
   ultimaRecarga: string;
@@ -111,6 +112,22 @@ export interface NotificationConfig {
   webhookUrl: string;
 }
 
+export interface ProofAnalysisResult {
+  analyzed: boolean;
+  aiAvailable: boolean;
+  isValidReceipt: boolean;
+  matched: boolean;
+  amountMatched: boolean;
+  messageMatched: boolean;
+  detectedAmountCop: number | null;
+  detectedMessage: string | null;
+  detectedDestination: string | null;
+  detectedStatus: string | null;
+  confidence: number;
+  reason: string;
+  analyzedAt: string;
+}
+
 export interface OrderDetail {
   order_ref: string;
   player_id: string;
@@ -139,6 +156,8 @@ export interface OrderDetail {
   payment_id: string | null;
   comprobante_url: string | null;
   fallback_doc_or_phone: string | null;
+  verification_message?: string | null;
+  proof_analysis?: ProofAnalysisResult | null;
   provider_order_id: string | null;
   discount_pct: number;
   created_at: string;

@@ -13,7 +13,7 @@ import {
   ShieldCheck,
   Upload,
 } from 'lucide-react';
-import type { CatalogProduct, OrderDetail, VipSummaryLite } from '../types';
+import type { CatalogProduct, OrderDetail, ProofAnalysisResult, VipSummaryLite } from '../types';
 import { apiFetch, formatCop } from '../utils/api';
 import { buildPaymentProofSummary, copyToClipboard } from '../utils/clipboard';
 import { playRechargeSuccessSound, playTone } from '../utils/sound';
@@ -421,7 +421,13 @@ interface CheckoutViewProps {
   onOrderCreated: (payload: {
     order: OrderDetail;
     mode: 'B';
-    breb?: { key: string; qrDataUrl: string; amountCop: number; expiresAt: string };
+    breb?: {
+      key: string;
+      qrDataUrl: string;
+      amountCop: number;
+      verificationMessage?: string;
+      expiresAt: string;
+    };
   }) => void;
 }
 
@@ -445,7 +451,7 @@ export function CheckoutView({
 
   const finalCop =
     combinedDiscountPct > 0
-      ? Math.max(1000, Math.round((product.precio_venta_cop * (1 - combinedDiscountPct / 100)) / 1000) * 1000)
+      ? Math.max(1000, Math.round((product.precio_venta_cop * (1 - combinedDiscountPct / 100)) / 100) * 100)
       : product.precio_venta_cop;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -457,7 +463,13 @@ export function CheckoutView({
       error?: string;
       order?: OrderDetail;
       mode?: 'B';
-      breb?: { key: string; qrDataUrl: string; amountCop: number; expiresAt: string };
+      breb?: {
+        key: string;
+        qrDataUrl: string;
+        amountCop: number;
+        verificationMessage?: string;
+        expiresAt: string;
+      };
     }>('/api/orders', {
       method: 'POST',
       body: JSON.stringify({
@@ -522,7 +534,7 @@ export function CheckoutView({
                 </p>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Paga desde Nequi, Bancolombia, Daviplata o cualquier banco colombiano usando el QR o la llave @CSO881 y adjunta tu comprobante para acreditación inmediata.
+                Al generar la orden recibirás un mensaje aleatorio de verificación único. Inclúyelo en la nota de tu transferencia desde Nequi, Bancolombia o Daviplata para que el sistema analice tu comprobante y apruebe tu entrega automáticamente.
               </p>
             </div>
           </div>
@@ -633,7 +645,13 @@ export function CheckoutView({
 
 interface PaymentTransferProps {
   order: OrderDetail;
-  breb?: { key: string; qrDataUrl: string; amountCop: number; expiresAt: string };
+  breb?: {
+    key: string;
+    qrDataUrl: string;
+    amountCop: number;
+    verificationMessage?: string;
+    expiresAt: string;
+  };
   autoDeliveryEnabled?: boolean;
   onComplete: (orderRef: string) => void;
 }
@@ -645,12 +663,16 @@ export function PaymentTransferView({
   onComplete,
 }: PaymentTransferProps) {
   const { showToast } = useToast();
-  const [copiedField, setCopiedField] = useState<'key' | 'order' | 'proof' | null>(null);
+  const [copiedField, setCopiedField] = useState<'key' | 'message' | 'order' | 'proof' | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(15 * 60);
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [analysisResult, setAnalysisResult] = useState<ProofAnalysisResult | null>(null);
+  const [submittedPending, setSubmittedPending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const verificationMessage = order.verification_message || breb?.verificationMessage || '';
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -662,7 +684,7 @@ export function PaymentTransferView({
   const mm = String(Math.floor(secondsLeft / 60)).padStart(2, '0');
   const ss = String(secondsLeft % 60).padStart(2, '0');
 
-  const handleCopy = async (kind: 'key' | 'order' | 'proof', text: string) => {
+  const handleCopy = async (kind: 'key' | 'message' | 'order' | 'proof', text: string) => {
     const ok = await copyToClipboard(text);
     if (!ok) {
       playTone('error');
@@ -676,8 +698,12 @@ export function PaymentTransferView({
     }
     setCopiedField(kind);
     playTone('click');
-    const labels: Record<'key' | 'order' | 'proof', { title: string; description: string }> = {
+    const labels: Record<'key' | 'message' | 'order' | 'proof', { title: string; description: string }> = {
       key: { title: 'Llave Bre-B copiada', description: text },
+      message: {
+        title: 'Mensaje de verificación copiado',
+        description: 'Pégalo en la nota/concepto de tu transferencia Bre-B',
+      },
       order: { title: 'Número de orden copiado', description: text },
       proof: {
         title: 'Comprobante de pago copiado',
@@ -694,10 +720,13 @@ export function PaymentTransferView({
     }, 1800);
   };
 
-  // Subir comprobante Bre-B (auto-acredita si está habilitado en el servidor)
+  // Subir comprobante Bre-B (analiza monto + mensaje aleatorio y auto-aprueba si coincide)
   const handleUploadProof = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setAnalysisResult(null);
+    setSubmittedPending(false);
+
     if (!file) {
       setErrorMsg('Adjunta la imagen o PDF de tu comprobante (máximo 5 MB).');
       return;
@@ -714,6 +743,7 @@ export function PaymentTransferView({
     const { ok, data } = await apiFetch<{
       ok?: boolean;
       autoApproved?: boolean;
+      analysis?: ProofAnalysisResult;
       estado?: string;
       message?: string;
       error?: string;
@@ -729,14 +759,31 @@ export function PaymentTransferView({
       return;
     }
 
-    if (data.autoApproved && data.estado === 'completed') {
-      playRechargeSuccessSound();
-    } else {
-      playTone('success');
+    if (data.autoApproved) {
+      if (data.estado === 'completed') {
+        playRechargeSuccessSound();
+      } else {
+        playTone('success');
+      }
+      setFeedback(data.message || 'Comprobante verificado y pago aprobado automáticamente.');
+      setTimeout(() => onComplete(order.order_ref), 1100);
+      return;
     }
 
-    setFeedback(data.message || 'Comprobante procesado.');
-    setTimeout(() => onComplete(order.order_ref), 1050);
+    if (data.analysis) {
+      setAnalysisResult(data.analysis);
+      setSubmittedPending(true);
+      if (data.analysis.isValidReceipt) {
+        playTone('click');
+      } else {
+        playTone('error');
+      }
+      return;
+    }
+
+    playTone('success');
+    setFeedback(data.message || 'Comprobante recibido.');
+    setTimeout(() => onComplete(order.order_ref), 1100);
   };
 
   return (
@@ -758,17 +805,12 @@ export function PaymentTransferView({
           </div>
 
           <div className="inline-flex items-center gap-2 rounded-xl border border-orange-500/30 bg-orange-500/10 px-3.5 py-2 text-xs font-mono-num font-semibold text-orange-600 dark:text-orange-300">
-            <motion.span
-              animate={{ opacity: [1, 0.35, 1] }}
-              transition={{ duration: 1.4, repeat: Infinity }}
-              className="h-2 w-2 rounded-full bg-orange-500"
-            />
             <Clock className="h-4 w-4" />
             <span>Expira en {mm}:{ss}</span>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
           <div className="md:col-span-5 relative overflow-hidden flex flex-col items-center justify-center rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white p-5">
             <motion.div
               aria-hidden="true"
@@ -794,7 +836,7 @@ export function PaymentTransferView({
           <div className="md:col-span-7 space-y-4">
             <div>
               <p className="text-xs text-slate-500 dark:text-slate-400">Monto exacto a transferir</p>
-              <p className="font-mono-num text-3xl font-extrabold text-orange-500">
+              <p className="font-mono-num text-3xl font-extrabold text-orange-500 tabular-nums">
                 {formatCop(order.monto_cop)}
               </p>
             </div>
@@ -818,6 +860,36 @@ export function PaymentTransferView({
                 </motion.button>
               </div>
             </div>
+
+            {verificationMessage && (
+              <div className="rounded-xl border-2 border-orange-500/50 bg-orange-500/10 p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold uppercase tracking-wider text-orange-700 dark:text-orange-300">
+                    Mensaje de verificación obligatorio
+                  </p>
+                  <span className="text-[11px] font-semibold text-orange-600 dark:text-orange-400">
+                    Aprobación automática
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="font-mono-num text-xl sm:text-2xl font-extrabold text-slate-950 dark:text-white tracking-wider">
+                    {verificationMessage}
+                  </span>
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.96 }}
+                    onClick={() => void handleCopy('message', verificationMessage)}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-orange-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-orange-600 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    {copiedField === 'message' ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                    {copiedField === 'message' ? 'Copiado' : 'Copiar mensaje'}
+                  </motion.button>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-700 dark:text-slate-300">
+                  Copia y pega este código en la <strong>nota, descripción o concepto</strong> de tu transferencia Bre-B. Al subir tu comprobante, la plataforma leerá el valor y el mensaje para aprobar tu entrega automáticamente.
+                </p>
+              </div>
+            )}
 
             <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] px-4 py-3 text-xs space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -852,10 +924,15 @@ export function PaymentTransferView({
                   onClick={() =>
                     void handleCopy(
                       'proof',
-                      buildPaymentProofSummary(order, {
-                        brebKey: breb?.key,
-                        proofFileName: file?.name || null,
-                      })
+                      buildPaymentProofSummary(
+                        verificationMessage
+                          ? { ...order, verification_message: verificationMessage }
+                          : order,
+                        {
+                          brebKey: breb?.key,
+                          proofFileName: file?.name || null,
+                        }
+                      )
                     )
                   }
                   className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 transition-colors whitespace-nowrap shrink-0"
@@ -902,7 +979,7 @@ export function PaymentTransferView({
                 />
                 <span>
                   {autoDeliveryEnabled
-                    ? 'Verificando comprobante Bre-B y acreditando automáticamente...'
+                    ? 'Analizando comprobante, monto COP y mensaje de verificación...'
                     : 'Validando y enviando tu comprobante Bre-B...'}
                 </span>
               </div>
@@ -913,6 +990,60 @@ export function PaymentTransferView({
                   transition={{ duration: 1.2, repeat: Infinity, ease: 'easeInOut' }}
                   className="h-full w-1/2 rounded-full bg-amber-500"
                 />
+              </div>
+            </motion.div>
+          )}
+
+          {submittedPending && analysisResult && !feedback && (
+            <motion.div
+              key="breb-analysis-review"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              className="rounded-2xl border border-amber-500/45 bg-amber-500/10 p-4 sm:p-5 space-y-3"
+            >
+              <div className="flex items-start gap-3">
+                <ShieldAlert className="h-5 w-5 text-amber-500 shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <p className="text-sm font-bold text-slate-950 dark:text-white">
+                    Comprobante recibido · En revisión manual
+                  </p>
+                  <p className="text-xs text-slate-700 dark:text-slate-300">
+                    {analysisResult.reason}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white/80 dark:bg-[#090B10]/80 px-3 py-2">
+                  <p className="text-slate-500">Monto en comprobante</p>
+                  <p className={`font-mono-num font-bold mt-0.5 ${analysisResult.amountMatched ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                    {analysisResult.detectedAmountCop !== null
+                      ? `${formatCop(analysisResult.detectedAmountCop)} (esperado ${formatCop(order.monto_cop)})`
+                      : `No detectado (esperado ${formatCop(order.monto_cop)})`}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white/80 dark:bg-[#090B10]/80 px-3 py-2">
+                  <p className="text-slate-500">Mensaje de verificación</p>
+                  <p className={`font-mono-num font-bold mt-0.5 break-all ${analysisResult.messageMatched ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                    {analysisResult.detectedMessage
+                      ? `${analysisResult.detectedMessage} (esperado ${verificationMessage || '—'})`
+                      : `No visible (esperado ${verificationMessage || '—'})`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Puedes volver a subir otra captura más nítida abajo o pasar al seguimiento manual.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onComplete(order.order_ref)}
+                  className="min-h-[40px] rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Ver seguimiento manual de mi orden
+                </button>
               </div>
             </motion.div>
           )}
@@ -948,7 +1079,7 @@ export function PaymentTransferView({
               <div className="min-w-0">
                 <p className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  Comprobante verificado
+                  Comprobante verificado automáticamente
                 </p>
                 <p className="text-sm font-semibold text-slate-900 dark:text-white mt-0.5">
                   {feedback} Abriendo tu recibo...
@@ -965,7 +1096,8 @@ export function PaymentTransferView({
             </h2>
             {autoDeliveryEnabled && (
               <p className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
-                Entrega automática activa: al subir tu comprobante válido se acredita al instante sin esperar aprobación manual.
+                Análisis automático activo: si el comprobante muestra el monto exacto y el mensaje aleatorio{' '}
+                <span className="font-mono-num font-bold">{verificationMessage || 'BD-...'}</span>, el pago se acepta y entrega al instante.
               </p>
             )}
           </div>
@@ -991,13 +1123,11 @@ export function PaymentTransferView({
           >
             <Upload className="h-4 w-4" />
             {uploading
-              ? autoDeliveryEnabled
-                ? 'Acreditando pedido automáticamente...'
-                : 'Verificando comprobante Bre-B...'
+              ? 'Analizando comprobante...'
               : feedback
               ? 'Abriendo recibo de entrega...'
               : autoDeliveryEnabled
-              ? 'Subir comprobante y acreditar al instante'
+              ? 'Analizar comprobante y acreditar'
               : 'Enviar comprobante a verificación'}
           </motion.button>
         </form>

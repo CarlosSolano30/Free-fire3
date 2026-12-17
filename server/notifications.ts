@@ -14,12 +14,43 @@ export interface AdminNotificationRow {
 }
 
 const sseClients = new Set<Response>();
+const liveBoardClients = new Set<Response>();
 
 export function registerNotificationSseClient(res: Response) {
   sseClients.add(res);
   res.on('close', () => {
     sseClients.delete(res);
   });
+}
+
+export function registerLiveBoardSseClient(res: Response) {
+  liveBoardClients.add(res);
+  res.on('close', () => {
+    liveBoardClients.delete(res);
+  });
+}
+
+export function broadcastLiveBoardUpdate(payload?: {
+  orderRef?: string;
+  playerId?: string;
+  diamantes?: number;
+  origen?: string;
+  completedAt?: string;
+}) {
+  const data = JSON.stringify({
+    orderRef: payload?.orderRef || null,
+    diamantes: payload?.diamantes || 0,
+    origen: payload?.origen || 'compra',
+    completedAt: payload?.completedAt || new Date().toISOString(),
+  });
+  const frame = `event: live_board_update\ndata: ${data}\n\n`;
+  for (const client of liveBoardClients) {
+    try {
+      client.write(frame);
+    } catch {
+      liveBoardClients.delete(client);
+    }
+  }
 }
 
 function getSetting(key: string): string {

@@ -15,7 +15,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import type { AdminNotificationItem, NotificationConfig } from '../types';
+import type { AdminNotificationItem, NotificationConfig, ProofAnalysisResult } from '../types';
 import { apiFetch, formatCop } from '../utils/api';
 import { formatRelativeTimeEs } from '../utils/celebration';
 import { playRechargeSuccessSound, playTone } from '../utils/sound';
@@ -66,6 +66,8 @@ interface AdminDashboardData {
     estado: string;
     comprobante_url: string | null;
     fallback_doc_or_phone: string | null;
+    verification_message?: string | null;
+    proof_analysis?: string | ProofAnalysisResult | null;
     provider_order_id: string | null;
     created_at: string;
   }>;
@@ -130,7 +132,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
   const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
-  const [usdRateDraft, setUsdRateDraft] = useState('4250');
+  const [usdRateDraft, setUsdRateDraft] = useState('3500');
 
   // Notificaciones en vivo (SSE + Browser Notification API + Telegram/Webhook)
   const [notifications, setNotifications] = useState<AdminNotificationItem[]>([]);
@@ -180,7 +182,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
         return;
       }
       setDashboard(res.data);
-      setUsdRateDraft(res.data.settings.usd_cop_rate || '4250');
+      setUsdRateDraft(res.data.settings.usd_cop_rate || '3500');
       setAutoApproveMaxDraft(res.data.settings.auto_approve_max_cop || '250000');
       const drafts: Record<string, string> = {};
       for (const p of res.data.products) drafts[p.id] = String(p.precio_venta_cop);
@@ -286,7 +288,10 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
     onSetAdminToken(data.token);
   };
 
-  const runOrderAction = async (orderRef: string, action: 'approve' | 'reject' | 'retry' | 'refund') => {
+  const runOrderAction = async (
+    orderRef: string,
+    action: 'approve' | 'reject' | 'retry' | 'refund' | 'complete-manual'
+  ) => {
     if (!adminToken) return;
     setActionMsg(null);
     const { ok, data } = await apiFetch<{ ok?: boolean; estado?: string; error?: string }>(
@@ -419,12 +424,16 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
 
   const handleUpdateSettings = async (patch: Record<string, unknown>) => {
     if (!adminToken) return;
-    await apiFetch('/api/admin/settings', {
+    const res = await apiFetch<{ ok?: boolean; recalculated?: number }>('/api/admin/settings', {
       method: 'POST',
       adminToken,
       body: JSON.stringify(patch),
     });
-    setActionMsg('Configuración operativa actualizada.');
+    setActionMsg(
+      typeof res.data?.recalculated === 'number' && res.data.recalculated > 0
+        ? `Tasa y precios recalculados en ${res.data.recalculated.toLocaleString('es-CO')} productos.`
+        : 'Configuración operativa actualizada.'
+    );
     onCatalogUpdated();
     void loadDashboard();
   };
@@ -778,7 +787,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                 </span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl">
-                Cuando está activa, apenas el cliente sube un comprobante válido (imagen JPG/PNG/WEBP o PDF real y no duplicado) dentro del tope en COP, el pedido se acredita automáticamente al instante sin esperar tu clic. Si falta saldo USD, pasa a revisión manual.
+                Cuando está activa, la plataforma analiza cada comprobante Bre-B y solo aprueba automáticamente si coinciden el monto en COP y el mensaje aleatorio único de la orden (dentro del tope). Si no coinciden o falta saldo USD, pasa aquí a revisión manual.
               </p>
             </div>
 
@@ -840,7 +849,20 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                 </span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {pendingOrders.map((o) => (
+                {pendingOrders.map((o) => {
+                  let parsedAnalysis: ProofAnalysisResult | null = null;
+                  if (o.proof_analysis) {
+                    if (typeof o.proof_analysis === 'string') {
+                      try {
+                        parsedAnalysis = JSON.parse(o.proof_analysis) as ProofAnalysisResult;
+                      } catch {
+                        parsedAnalysis = null;
+                      }
+                    } else {
+                      parsedAnalysis = o.proof_analysis;
+                    }
+                  }
+                  return (
                   <div
                     key={o.id}
                     className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -853,6 +875,16 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                         {o.nick_verificado} (ID <span className="font-mono-num">{o.player_id}</span>)
                       </p>
                       <p className="text-slate-500">{o.product_name}</p>
+                      {o.verification_message && (
+                        <p className="font-mono-num text-[11px] font-semibold text-orange-600 dark:text-orange-400">
+                          Mensaje esperado: {o.verification_message}
+                        </p>
+                      )}
+                      {parsedAnalysis && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                          Análisis: {parsedAnalysis.reason}
+                        </p>
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       {o.comprobante_url && (
@@ -880,7 +912,8 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
@@ -915,6 +948,11 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                     <td className="p-3.5">
                       <p>{o.metodo_pago}</p>
                       <p className="text-slate-500">{o.origen}</p>
+                      {o.verification_message && (
+                        <p className="font-mono-num text-[10px] text-orange-500 font-semibold">
+                          Msg: {o.verification_message}
+                        </p>
+                      )}
                       {o.fallback_doc_or_phone && (
                         <p className="text-[10px] text-blue-500">Doc/Cel: {o.fallback_doc_or_phone}</p>
                       )}
@@ -959,6 +997,14 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                             </button>
                             <button
                               type="button"
+                              onClick={() => runOrderAction(o.order_ref, 'complete-manual')}
+                              title="Marcar entregada manualmente sin pasar por Central One"
+                              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400"
+                            >
+                              <CheckCheck className="h-3.5 w-3.5" /> Entregada
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => runOrderAction(o.order_ref, 'reject')}
                               className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white"
                             >
@@ -974,6 +1020,14 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                               className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white"
                             >
                               <RotateCcw className="h-3.5 w-3.5" /> Reintentar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => runOrderAction(o.order_ref, 'complete-manual')}
+                              title="Marcar entregada manualmente y actualizar ranking en vivo"
+                              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                            >
+                              <CheckCheck className="h-3.5 w-3.5" /> Marcar entregada
                             </button>
                             <button
                               type="button"
