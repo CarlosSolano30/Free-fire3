@@ -7,6 +7,7 @@ import {
   Copy,
   Gem,
   Gift,
+  Mail,
   QrCode,
   ShieldAlert,
   ShieldCheck,
@@ -15,7 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { OrderDetail } from '../types';
-import { formatCop } from '../utils/api';
+import { apiFetch, formatOrderAmount } from '../utils/api';
 import { buildPaymentProofSummary, copyToClipboard } from '../utils/clipboard';
 import { fireDeliveryConfetti, formatRelativeTimeEs } from '../utils/celebration';
 import { playRechargeSuccessSound, playTone } from '../utils/sound';
@@ -50,6 +51,16 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
   const [copiedKind, setCopiedKind] = useState<'order' | 'proof' | null>(null);
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
   const [burstKey, setBurstKey] = useState(0);
+  const [localEmailStatus, setLocalEmailStatus] = useState<string | null | undefined>(
+    order.email_status
+  );
+  const [resendingEmail, setResendingEmail] = useState(false);
+
+  useEffect(() => {
+    setLocalEmailStatus(order.email_status);
+  }, [order.order_ref, order.email_status]);
+
+  const effectiveEmailStatus = localEmailStatus ?? order.email_status ?? null;
 
   const isCompleted = order.estado === 'completed';
   const isGiftCard =
@@ -60,6 +71,37 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
     order.estado
   );
   const isFailedOrReview = ['failed', 'refunded', 'manual_review'].includes(order.estado);
+
+  const handleResendEmail = async () => {
+    setResendingEmail(true);
+    const { ok, data } = await apiFetch<{
+      ok?: boolean;
+      status?: string;
+      error?: string;
+    }>(`/api/orders/${encodeURIComponent(order.order_ref)}/resend-email`, {
+      method: 'POST',
+    });
+    setResendingEmail(false);
+    if (ok) {
+      setLocalEmailStatus(data.status || 'sent');
+      playTone('success');
+      showToast({
+        title: 'Confirmación enviada por correo',
+        description: order.customer_email || undefined,
+        variant: 'success',
+      });
+      return;
+    }
+    if (data.status) {
+      setLocalEmailStatus(data.status);
+    }
+    playTone('error');
+    showToast({
+      title: 'No se pudo enviar el correo',
+      description: data.error || 'Verifica la configuración de correo en la tienda.',
+      variant: 'error',
+    });
+  };
 
   const copyOrderRef = async () => {
     const ok = await copyToClipboard(order.order_ref);
@@ -121,13 +163,22 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
     setBurstKey((k) => k + 1);
   };
 
-  // Paso activo dentro de la línea de verificación Bre-B
+  // Paso activo dentro de la línea de verificación de pago
   const stepIndex =
     order.estado === 'completed'
       ? 3
       : order.estado === 'paid' || order.estado === 'delivering'
       ? 2
       : 1;
+
+  const paymentMethodLabel =
+    order.origen === 'canje'
+      ? 'Canje interno'
+      : order.metodo_pago === 'binance_pay'
+      ? 'Binance Pay / USDT'
+      : order.metodo_pago === 'card_checkout'
+      ? 'Tarjeta Crédito / Débito'
+      : 'Bre-B (@CSO881)';
 
   const verificationSteps = [
     {
@@ -141,13 +192,17 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
         order.origen === 'canje'
           ? 'Fichas verificadas'
           : stepIndex >= 2
-          ? 'Pago Bre-B aprobado'
-          : 'Verificando pago Bre-B',
+          ? `Pago ${order.metodo_pago === 'binance_pay' ? 'Binance' : order.metodo_pago === 'card_checkout' ? 'Tarjeta' : 'Bre-B'} aprobado`
+          : `Verificando pago ${order.metodo_pago === 'binance_pay' ? 'Binance' : order.metodo_pago === 'card_checkout' ? 'Tarjeta' : 'Bre-B'}`,
       sub:
         order.origen === 'canje'
           ? 'Saldo descontado'
           : stepIndex >= 2
-          ? 'Comprobante validado'
+          ? 'Pago confirmado'
+          : order.metodo_pago === 'binance_pay'
+          ? 'Revisando transferencia USDT'
+          : order.metodo_pago === 'card_checkout'
+          ? 'Confirmando pasarela segura'
           : 'Revisando transferencia @CSO881',
     },
     {
@@ -424,7 +479,7 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
                 { label: 'Jugador / ID', value: `${order.nick_verificado} (${order.player_id})`, mono: false },
                 {
                   label: 'Valor pagado',
-                  value: order.origen === 'canje' ? 'Canje de Fichas' : formatCop(order.monto_cop),
+                  value: formatOrderAmount(order),
                   mono: true,
                 },
               ].map((cell) => (
@@ -445,11 +500,47 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
               <span>
-                Método: {order.origen === 'canje' ? 'Canje interno' : 'Bre-B (@CSO881)'} · Actualizado{' '}
+                Método: {paymentMethodLabel} · Actualizado{' '}
                 {formatRelativeTimeEs(order.updated_at || order.created_at)}
               </span>
               {order.provider_order_id && <span>Despacho: {order.provider_order_id}</span>}
             </div>
+
+            {order.customer_email && (
+              <div
+                className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] ${
+                  effectiveEmailStatus === 'sent' || effectiveEmailStatus === 'already_sent'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : effectiveEmailStatus === 'failed' || effectiveEmailStatus === 'not_configured'
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                    : 'border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#090B10]/60 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Mail className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    {effectiveEmailStatus === 'sent' || effectiveEmailStatus === 'already_sent'
+                      ? `Confirmación enviada automáticamente a ${order.customer_email}`
+                      : effectiveEmailStatus === 'not_configured'
+                      ? `Correo vinculado (${order.customer_email}) · El administrador debe activar Resend/SMTP para enviar el aviso`
+                      : effectiveEmailStatus === 'failed'
+                      ? `No se pudo entregar el correo a ${order.customer_email}`
+                      : `Notificación de entrega vinculada a ${order.customer_email}`}
+                  </span>
+                </span>
+
+                {effectiveEmailStatus !== 'sent' && effectiveEmailStatus !== 'already_sent' && (
+                  <button
+                    type="button"
+                    disabled={resendingEmail}
+                    onClick={() => void handleResendEmail()}
+                    className="font-semibold underline hover:no-underline disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {resendingEmail ? 'Enviando...' : 'Reintentar correo'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="relative pt-1">
@@ -638,11 +729,6 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
                   )}
                 </button>
               </div>
-              {order.verification_message && (
-                <p className="mt-1 font-mono-num text-[11px] text-orange-600 dark:text-orange-300">
-                  Msg: {order.verification_message}
-                </p>
-              )}
             </div>
             <div>
               <p className="text-slate-500">Paquete</p>
@@ -657,10 +743,20 @@ export function OrderStatusReceiptCard({ order, onGoCatalog }: OrderStatusReceip
             <div>
               <p className="text-slate-500">Total / Origen</p>
               <p className="font-mono-num font-semibold mt-0.5">
-                {order.origen === 'canje' ? 'Canje Fichas' : formatCop(order.monto_cop)}
+                {formatOrderAmount(order)}
               </p>
             </div>
           </div>
+
+          {order.customer_email && isPending && (
+            <div className="relative flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 pt-1">
+              <Mail className="h-3.5 w-3.5 text-orange-500 shrink-0" />
+              <span>
+                Al completarse la entrega enviaremos el recibo automáticamente a{' '}
+                <strong className="text-slate-900 dark:text-white">{order.customer_email}</strong>.
+              </span>
+            </div>
+          )}
 
           <div className="relative flex flex-wrap items-center gap-2.5 pt-1">
             <button

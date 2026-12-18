@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import { ulid } from 'ulid';
 import { getSessionSecret } from './auth.ts';
-import { appendCoinsLedger, currentPeriodKey, db, ensureWallet, recordAuditLog } from './db.ts';
+import {
+  appendCoinsLedger,
+  currentPeriodKey,
+  db,
+  ensureWallet,
+  getUserNotificationEmail,
+  recordAuditLog,
+} from './db.ts';
 import {
   deliverOrderToProvider,
   incrementMissionProgress,
@@ -665,11 +672,12 @@ export function redeemCoinsForOrder(params: {
     }
 
     const now = new Date().toISOString();
+    const customerEmail = getUserNotificationEmail(params.userId);
     db.prepare(
       `INSERT INTO orders (
         id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop,
-        metodo_pago, origen, estado, discount_pct, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, 'fichas_canje', 'canje', 'paid', ?, ?, ?)`
+        metodo_pago, origen, estado, customer_email, discount_pct, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 'fichas_canje', 'canje', 'paid', ?, ?, ?, ?)`
     ).run(
       ulid(),
       orderRef,
@@ -677,6 +685,7 @@ export function redeemCoinsForOrder(params: {
       params.playerId,
       params.nickVerificado,
       product.id,
+      customerEmail,
       vipTier.redeemDiscountPct,
       now,
       now

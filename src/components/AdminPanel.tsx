@@ -4,8 +4,12 @@ import {
   BellRing,
   Check,
   CheckCheck,
+  Coins,
+  CreditCard,
   Eye,
+  Globe,
   Lock,
+  Mail,
   Pause,
   Play,
   RefreshCw,
@@ -15,9 +19,18 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import type { AdminNotificationItem, NotificationConfig, ProofAnalysisResult } from '../types';
-import { apiFetch, formatCop } from '../utils/api';
+import type {
+  AdminNotificationItem,
+  BinancePublicStatus,
+  CardGatewayPublicStatus,
+  EmailConfigStatus,
+  LatamCountryConfig,
+  NotificationConfig,
+  ProofAnalysisResult,
+} from '../types';
+import { apiFetch, formatCop, formatOrderAmount } from '../utils/api';
 import { formatRelativeTimeEs } from '../utils/celebration';
+import { useCurrency } from '../contexts/CurrencyContext';
 import { playRechargeSuccessSound, playTone } from '../utils/sound';
 
 interface AdminDashboardData {
@@ -60,6 +73,11 @@ interface AdminDashboardData {
     nick_verificado: string;
     product_name: string;
     monto_cop: number;
+    currency?: string;
+    monto_local?: number | null;
+    monto_usdt?: number | null;
+    country_code?: string | null;
+    customer_email?: string | null;
     costo_proveedor_cop: number;
     metodo_pago: string;
     origen: string;
@@ -111,6 +129,24 @@ interface AdminDashboardData {
   adminNotifications?: AdminNotificationItem[];
   unreadNotifications?: number;
   notificationConfig?: NotificationConfig;
+  emailConfig?: EmailConfigStatus;
+  binanceConfig?: BinancePublicStatus;
+  cardConfig?: CardGatewayPublicStatus;
+  recentEmails?: Array<{
+    order_ref: string;
+    recipient_email: string;
+    subject: string;
+    status: string;
+    provider: string;
+    error_message?: string | null;
+    created_at: string;
+  }>;
+  currencies?: {
+    countries: LatamCountryConfig[];
+    rates: Record<string, number>;
+    overrides?: Record<string, number>;
+    updatedAt: string | null;
+  };
 }
 
 interface AdminPanelProps {
@@ -120,6 +156,7 @@ interface AdminPanelProps {
 }
 
 export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: AdminPanelProps) {
+  const { refreshCurrencies } = useCurrency();
   const [authConfigured, setAuthConfigured] = useState<boolean | null>(null);
   const [configuredUsername, setConfiguredUsername] = useState<string | null>(null);
   const [username, setUsername] = useState('');
@@ -128,7 +165,9 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
 
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(false);
-  const [activeTab, setActiveTab] = useState<'orders' | 'notifications' | 'skus' | 'logs'>('orders');
+  const [activeTab, setActiveTab] = useState<
+    'orders' | 'integrations' | 'notifications' | 'skus' | 'logs'
+  >('orders');
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
   const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
@@ -149,6 +188,38 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
   const [savingCentralOne, setSavingCentralOne] = useState(false);
   const [autoApproveMaxDraft, setAutoApproveMaxDraft] = useState('250000');
   const [skuSearchDraft, setSkuSearchDraft] = useState('');
+
+  // Config Correo Transaccional (Resend / SMTP)
+  const [emailFromDraft, setEmailFromDraft] = useState('BooyahDrop <soporte@booyahdrop.com>');
+  const [resendKeyDraft, setResendKeyDraft] = useState('');
+  const [smtpHostDraft, setSmtpHostDraft] = useState('');
+  const [smtpPortDraft, setSmtpPortDraft] = useState('587');
+  const [smtpUserDraft, setSmtpUserDraft] = useState('');
+  const [smtpPassDraft, setSmtpPassDraft] = useState('');
+  const [smtpSecureDraft, setSmtpSecureDraft] = useState(false);
+  const [testEmailToDraft, setTestEmailToDraft] = useState('');
+  const [savingEmailConfig, setSavingEmailConfig] = useState(false);
+
+  // Config Pagos LATAM (Bre-B, Binance Pay / USDT, Tarjetas)
+  const [brebKeyDraft, setBrebKeyDraft] = useState('@CSO881');
+  const [binancePayIdDraft, setBinancePayIdDraft] = useState('');
+  const [binanceNameDraft, setBinanceNameDraft] = useState('BooyahDrop');
+  const [binanceTrc20Draft, setBinanceTrc20Draft] = useState('');
+  const [binanceBep20Draft, setBinanceBep20Draft] = useState('');
+  const [binanceApiKeyDraft, setBinanceApiKeyDraft] = useState('');
+  const [binanceApiSecretDraft, setBinanceApiSecretDraft] = useState('');
+  const [cardProviderDraft, setCardProviderDraft] = useState('auto');
+  const [stripeSecretDraft, setStripeSecretDraft] = useState('');
+  const [stripeWebhookDraft, setStripeWebhookDraft] = useState('');
+  const [wompiPublicDraft, setWompiPublicDraft] = useState('');
+  const [wompiIntegrityDraft, setWompiIntegrityDraft] = useState('');
+  const [mpAccessTokenDraft, setMpAccessTokenDraft] = useState('');
+  const [savingPaymentConfig, setSavingPaymentConfig] = useState(false);
+
+  // Tasas LATAM
+  const [refreshingFx, setRefreshingFx] = useState(false);
+  const [fxDrafts, setFxDrafts] = useState<Record<string, string>>({});
+
   const lastAlertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -197,6 +268,30 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
       if (res.data.notificationConfig) {
         setTelegramChatIdDraft(res.data.notificationConfig.telegramChatId || '');
         setWebhookUrlDraft(res.data.notificationConfig.webhookUrl || '');
+      }
+      if (res.data.emailConfig) {
+        setEmailFromDraft(res.data.emailConfig.from || 'BooyahDrop <soporte@booyahdrop.com>');
+        setSmtpHostDraft(res.data.emailConfig.smtpHost || '');
+        setSmtpPortDraft(String(res.data.emailConfig.smtpPort || 587));
+        setSmtpUserDraft(res.data.emailConfig.smtpUser || '');
+      }
+      setBrebKeyDraft(res.data.settings.breb_key || '@CSO881');
+      if (res.data.binanceConfig) {
+        setBinancePayIdDraft(res.data.binanceConfig.payId || '');
+        setBinanceNameDraft(res.data.binanceConfig.accountName || 'BooyahDrop');
+        setBinanceTrc20Draft(res.data.binanceConfig.usdtTrc20 || '');
+        setBinanceBep20Draft(res.data.binanceConfig.usdtBep20 || '');
+      }
+      if (res.data.cardConfig) {
+        setCardProviderDraft(res.data.cardConfig.preferred || 'auto');
+      }
+      setWompiPublicDraft(res.data.settings.wompi_public_key || '');
+      if (res.data.currencies?.rates) {
+        const fxNext: Record<string, string> = {};
+        for (const [k, v] of Object.entries(res.data.currencies.rates)) {
+          fxNext[k] = String(v);
+        }
+        setFxDrafts(fxNext);
       }
     },
     [adminToken, onSetAdminToken]
@@ -290,17 +385,30 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
 
   const runOrderAction = async (
     orderRef: string,
-    action: 'approve' | 'reject' | 'retry' | 'refund' | 'complete-manual'
+    action: 'approve' | 'reject' | 'retry' | 'refund' | 'complete-manual' | 'resend-email'
   ) => {
     if (!adminToken) return;
     setActionMsg(null);
-    const { ok, data } = await apiFetch<{ ok?: boolean; estado?: string; error?: string }>(
-      `/api/admin/orders/${encodeURIComponent(orderRef)}/${action}`,
-      { method: 'POST', adminToken }
-    );
+    const { ok, data } = await apiFetch<{
+      ok?: boolean;
+      estado?: string;
+      status?: string;
+      recipientEmail?: string | null;
+      error?: string;
+    }>(`/api/admin/orders/${encodeURIComponent(orderRef)}/${action}`, {
+      method: 'POST',
+      adminToken,
+    });
     if (!ok && data.error) {
       setActionMsg(data.error);
       playTone('error');
+    } else if (action === 'resend-email') {
+      setActionMsg(
+        data.status === 'already_sent'
+          ? `La orden ${orderRef} ya había recibido confirmación en ${data.recipientEmail || 'su correo'}.`
+          : `Confirmación enviada a ${data.recipientEmail || 'el cliente'} (${orderRef}).`
+      );
+      playTone('success');
     } else {
       setActionMsg(`Orden ${orderRef} actualizada (${data.estado || action}).`);
       if (data.estado === 'completed') {
@@ -422,18 +530,162 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
     void loadDashboard();
   };
 
+  const handleSaveEmailConfig = async (sendTest: boolean) => {
+    if (!adminToken) return;
+    setSavingEmailConfig(true);
+    setActionMsg(null);
+    const res = await apiFetch<{
+      ok?: boolean;
+      emailConfig?: EmailConfigStatus;
+      testResult?: { ok: boolean; status: string; error?: string } | null;
+      error?: string;
+    }>('/api/admin/integrations/email', {
+      method: 'POST',
+      adminToken,
+      body: JSON.stringify({
+        emailFrom: emailFromDraft.trim(),
+        resendApiKey: resendKeyDraft.trim() || undefined,
+        smtpHost: smtpHostDraft.trim(),
+        smtpPort: Number(smtpPortDraft || 587),
+        smtpUser: smtpUserDraft.trim(),
+        smtpPass: smtpPassDraft.trim() || undefined,
+        smtpSecure: smtpSecureDraft,
+        testEmailTo: sendTest ? testEmailToDraft.trim() : undefined,
+      }),
+    });
+    setSavingEmailConfig(false);
+    if (!res.ok) {
+      setActionMsg(res.data.error || 'No se pudo guardar la configuración de correo.');
+      playTone('error');
+      return;
+    }
+    setResendKeyDraft('');
+    setSmtpPassDraft('');
+    if (sendTest) {
+      if (res.data.testResult?.ok) {
+        setActionMsg(`Correo guardado y prueba enviada a ${testEmailToDraft.trim()}.`);
+        playTone('success');
+      } else {
+        setActionMsg(
+          `Correo guardado, pero la prueba falló: ${res.data.testResult?.error || 'Revisa tus credenciales SMTP o Resend.'}`
+        );
+        playTone('error');
+      }
+    } else {
+      setActionMsg('Configuración de correo transaccional guardada.');
+      playTone('success');
+    }
+    void loadDashboard();
+  };
+
+  const handleSavePaymentIntegrations = async (clearMercadoPago = false) => {
+    if (!adminToken) return;
+    setSavingPaymentConfig(true);
+    setActionMsg(null);
+    const res = await apiFetch<{
+      ok?: boolean;
+      error?: string;
+      mpSellerSite?: string | null;
+      mpSellerCurrency?: string | null;
+    }>('/api/admin/integrations/payments', {
+      method: 'POST',
+      adminToken,
+      body: JSON.stringify({
+        brebKey: brebKeyDraft.trim(),
+        binancePayId: binancePayIdDraft.trim(),
+        binanceAccountName: binanceNameDraft.trim(),
+        binanceUsdtTrc20: binanceTrc20Draft.trim(),
+        binanceUsdtBep20: binanceBep20Draft.trim(),
+        binanceApiKey: binanceApiKeyDraft.trim() || undefined,
+        binanceApiSecret: binanceApiSecretDraft.trim() || undefined,
+        cardGatewayProvider: cardProviderDraft,
+        wompiPublicKey: wompiPublicDraft.trim(),
+        wompiIntegritySecret: wompiIntegrityDraft.trim() || undefined,
+        stripeSecretKey: stripeSecretDraft.trim() || undefined,
+        stripeWebhookSecret: stripeWebhookDraft.trim() || undefined,
+        mercadopagoAccessToken: clearMercadoPago ? undefined : mpAccessTokenDraft.trim() || undefined,
+        clearMercadoPago,
+      }),
+    });
+    setSavingPaymentConfig(false);
+    if (!res.ok) {
+      setActionMsg(res.data.error || 'No se pudieron guardar las pasarelas de pago.');
+      playTone('error');
+      return;
+    }
+    setBinanceApiKeyDraft('');
+    setBinanceApiSecretDraft('');
+    setStripeSecretDraft('');
+    setStripeWebhookDraft('');
+    setWompiIntegrityDraft('');
+    setMpAccessTokenDraft('');
+    setActionMsg(
+      clearMercadoPago
+        ? 'Token inválido de Mercado Pago eliminado.'
+        : res.data.mpSellerSite
+        ? `Métodos guardados. Mercado Pago verificado (${res.data.mpSellerSite} · ${res.data.mpSellerCurrency || 'OK'}).`
+        : 'Métodos de pago internacionales (Binance / Tarjetas / Bre-B) actualizados.'
+    );
+    playTone('success');
+    void refreshCurrencies();
+    onCatalogUpdated();
+    void loadDashboard();
+  };
+
+  const handleRefreshLatamFx = async (saveOverrides = false) => {
+    if (!adminToken) return;
+    setRefreshingFx(true);
+    setActionMsg(null);
+    const overrides: Record<string, number> = {};
+    if (saveOverrides) {
+      for (const [cur, raw] of Object.entries(fxDrafts)) {
+        const val = Number(raw);
+        if (Number.isFinite(val) && val > 0 && cur !== 'USD') {
+          overrides[cur] = val;
+        }
+      }
+    }
+    const res = await apiFetch<{ ok?: boolean; source?: string; error?: string }>(
+      '/api/admin/currencies/refresh',
+      {
+        method: 'POST',
+        adminToken,
+        body: JSON.stringify({
+          force: true,
+          overrides: saveOverrides ? overrides : undefined,
+        }),
+      }
+    );
+    setRefreshingFx(false);
+    if (!res.ok) {
+      setActionMsg(res.data.error || 'No se pudieron actualizar las tasas de cambio LATAM.');
+      playTone('error');
+      return;
+    }
+    setActionMsg(
+      saveOverrides
+        ? 'Tasas manuales y conversión LATAM guardadas.'
+        : `Tasas LATAM actualizadas en vivo (${res.data.source || 'FX'}).`
+    );
+    playTone('success');
+    void refreshCurrencies();
+    onCatalogUpdated();
+    void loadDashboard();
+  };
+
   const handleUpdateSettings = async (patch: Record<string, unknown>) => {
     if (!adminToken) return;
-    const res = await apiFetch<{ ok?: boolean; recalculated?: number }>('/api/admin/settings', {
+    const res = await apiFetch<{ ok?: boolean; recalculatedCount?: number }>('/api/admin/settings', {
       method: 'POST',
       adminToken,
       body: JSON.stringify(patch),
     });
     setActionMsg(
-      typeof res.data?.recalculated === 'number' && res.data.recalculated > 0
-        ? `Tasa y precios recalculados en ${res.data.recalculated.toLocaleString('es-CO')} productos.`
+      typeof res.data?.recalculatedCount === 'number' && res.data.recalculatedCount > 0
+        ? `Tasa y precios recalculados en ${res.data.recalculatedCount.toLocaleString('es-CO')} productos.`
         : 'Configuración operativa actualizada.'
     );
+    void refreshCurrencies();
     onCatalogUpdated();
     void loadDashboard();
   };
@@ -739,6 +991,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-white/[0.08] pb-3">
         {[
           { id: 'orders' as const, label: `Recargas y Órdenes (${dashboard.orders.length})` },
+          { id: 'integrations' as const, label: 'Pagos, Correos y Monedas' },
           {
             id: 'notifications' as const,
             label: `Notificaciones${unreadCount > 0 ? ` (${unreadCount} nuevas)` : ''}`,
@@ -787,7 +1040,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                 </span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 max-w-2xl">
-                Cuando está activa, la plataforma analiza cada comprobante Bre-B y solo aprueba automáticamente si coinciden el monto en COP y el mensaje aleatorio único de la orden (dentro del tope). Si no coinciden o falta saldo USD, pasa aquí a revisión manual.
+                Cuando está activa, la plataforma analiza cada comprobante Bre-B y aprueba automáticamente si coinciden la llave Bre-B oficial y el precio en COP (dentro del tope). Si no coinciden o falta saldo USD, pasa aquí a revisión manual.
               </p>
             </div>
 
@@ -869,17 +1122,16 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                   >
                     <div className="space-y-0.5 text-xs">
                       <p className="font-mono-num font-bold text-slate-950 dark:text-white">
-                        {o.order_ref} · {formatCop(o.monto_cop)}
+                        {o.order_ref} · {formatOrderAmount(o)}
+                        {o.country_code ? ` (${o.country_code})` : ''}
                       </p>
                       <p className="text-slate-700 dark:text-slate-300 font-semibold">
                         {o.nick_verificado} (ID <span className="font-mono-num">{o.player_id}</span>)
                       </p>
-                      <p className="text-slate-500">{o.product_name}</p>
-                      {o.verification_message && (
-                        <p className="font-mono-num text-[11px] font-semibold text-orange-600 dark:text-orange-400">
-                          Mensaje esperado: {o.verification_message}
-                        </p>
-                      )}
+                      <p className="text-slate-500">
+                        {o.product_name}
+                        {o.customer_email ? ` · ${o.customer_email}` : ''}
+                      </p>
                       {parsedAnalysis && (
                         <p className="text-[11px] text-amber-700 dark:text-amber-300">
                           Análisis: {parsedAnalysis.reason}
@@ -947,10 +1199,13 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                     <td className="p-3.5">{o.product_name}</td>
                     <td className="p-3.5">
                       <p>{o.metodo_pago}</p>
-                      <p className="text-slate-500">{o.origen}</p>
-                      {o.verification_message && (
-                        <p className="font-mono-num text-[10px] text-orange-500 font-semibold">
-                          Msg: {o.verification_message}
+                      <p className="text-slate-500">
+                        {o.origen}
+                        {o.country_code ? ` · ${o.country_code}` : ''}
+                      </p>
+                      {o.customer_email && (
+                        <p className="text-[10px] text-emerald-600 dark:text-emerald-400 truncate max-w-[160px]">
+                          {o.customer_email}
                         </p>
                       )}
                       {o.fallback_doc_or_phone && (
@@ -958,7 +1213,12 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                       )}
                     </td>
                     <td className="p-3.5 font-mono-num font-semibold">
-                      {o.origen === 'canje' ? 'Canje' : formatCop(o.monto_cop)}
+                      <p>{formatOrderAmount(o)}</p>
+                      {o.origen !== 'canje' && (o.currency || 'COP') !== 'COP' && (
+                        <p className="text-[10px] font-normal text-slate-500">
+                          {formatCop(o.monto_cop)}
+                        </p>
+                      )}
                     </td>
                     <td className="p-3.5 font-semibold">
                       <span
@@ -1024,7 +1284,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                             <button
                               type="button"
                               onClick={() => runOrderAction(o.order_ref, 'complete-manual')}
-                              title="Marcar entregada manualmente y actualizar ranking en vivo"
+                              title="Marcar entregada manualmente"
                               className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white"
                             >
                               <CheckCheck className="h-3.5 w-3.5" /> Marcar entregada
@@ -1038,6 +1298,16 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                             </button>
                           </>
                         )}
+                        {o.estado === 'completed' && o.customer_email && (
+                          <button
+                            type="button"
+                            onClick={() => runOrderAction(o.order_ref, 'resend-email')}
+                            title={`Enviar confirmación a ${o.customer_email}`}
+                            className="min-h-[34px] inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/[0.14] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-orange-500 hover:text-orange-500 whitespace-nowrap"
+                          >
+                            <Mail className="h-3.5 w-3.5" /> Enviar correo
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1045,6 +1315,537 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Tab Integraciones: Correos, Binance, Tarjetas y Monedas LATAM */}
+      {activeTab === 'integrations' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Correos Transaccionales */}
+            <section className="lg:col-span-6 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-orange-500/15 text-orange-500">
+                    <Mail className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                      Correos de Confirmación de Diamantes
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Estado:{' '}
+                      <strong className={dashboard.emailConfig?.configured ? 'text-emerald-500' : 'text-amber-500'}>
+                        {dashboard.emailConfig?.configured
+                          ? `Activo (${dashboard.emailConfig.provider.toUpperCase()})`
+                          : 'Sin configurar'}
+                      </strong>
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label htmlFor="email-from" className="block font-semibold mb-1">
+                    Remitente (From)
+                  </label>
+                  <input
+                    id="email-from"
+                    type="text"
+                    value={emailFromDraft}
+                    onChange={(e) => setEmailFromDraft(e.target.value)}
+                    placeholder="BooyahDrop <soporte@booyahdrop.com>"
+                    className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="resend-key" className="block font-semibold mb-1">
+                    Resend API Key (Opción recomendada){' '}
+                    {dashboard.emailConfig?.hasResendKey && (
+                      <span className="text-emerald-500 font-normal">(configurada)</span>
+                    )}
+                  </label>
+                  <input
+                    id="resend-key"
+                    type="password"
+                    value={resendKeyDraft}
+                    onChange={(e) => setResendKeyDraft(e.target.value)}
+                    placeholder="re_xxxxxxxxx (deja vacío para conservar actual)"
+                    className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs focus:border-orange-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                  <div className="sm:col-span-2">
+                    <label htmlFor="smtp-host" className="block font-semibold mb-1">
+                      SMTP Host (opcional si usas Gmail/Zoho/Hostinger)
+                    </label>
+                    <input
+                      id="smtp-host"
+                      type="text"
+                      value={smtpHostDraft}
+                      onChange={(e) => setSmtpHostDraft(e.target.value)}
+                      placeholder="smtp.zoho.com / smtp.gmail.com"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="smtp-port" className="block font-semibold mb-1">
+                      Puerto SMTP
+                    </label>
+                    <input
+                      id="smtp-port"
+                      type="number"
+                      value={smtpPortDraft}
+                      onChange={(e) => setSmtpPortDraft(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs focus:border-orange-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label htmlFor="smtp-user" className="block font-semibold mb-1">
+                      Usuario SMTP
+                    </label>
+                    <input
+                      id="smtp-user"
+                      type="text"
+                      value={smtpUserDraft}
+                      onChange={(e) => setSmtpUserDraft(e.target.value)}
+                      placeholder="soporte@booyahdrop.com"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="smtp-pass" className="block font-semibold mb-1">
+                      Contraseña / App Password{' '}
+                      {dashboard.emailConfig?.hasSmtpPass && (
+                        <span className="text-emerald-500 font-normal">(guardada)</span>
+                      )}
+                    </label>
+                    <input
+                      id="smtp-pass"
+                      type="password"
+                      value={smtpPassDraft}
+                      onChange={(e) => setSmtpPassDraft(e.target.value)}
+                      placeholder="••••••••"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs focus:border-orange-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={smtpSecureDraft}
+                    onChange={(e) => setSmtpSecureDraft(e.target.checked)}
+                  />
+                  Usar SSL/TLS directo (puerto 465)
+                </label>
+
+                <div className="pt-2 border-t border-slate-100 dark:border-white/[0.06] space-y-2">
+                  <label htmlFor="test-email-to" className="block font-semibold">
+                    Correo destino para envío de prueba
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      id="test-email-to"
+                      type="email"
+                      value={testEmailToDraft}
+                      onChange={(e) => setTestEmailToDraft(e.target.value)}
+                      placeholder="tu@correo.com"
+                      className="min-h-[40px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingEmailConfig}
+                      onClick={() => void handleSaveEmailConfig(false)}
+                      className="min-h-[40px] rounded-xl border border-slate-300 dark:border-white/[0.14] px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05] disabled:opacity-60"
+                    >
+                      Guardar correo
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingEmailConfig || !testEmailToDraft.trim()}
+                      onClick={() => void handleSaveEmailConfig(true)}
+                      className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      Guardar y probar
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {dashboard.recentEmails && dashboard.recentEmails.length > 0 && (
+                <div className="pt-3 border-t border-slate-100 dark:border-white/[0.06] space-y-2">
+                  <p className="text-[11px] font-semibold text-slate-500">Últimos envíos registrados</p>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto text-[11px]">
+                    {dashboard.recentEmails.map((em, idx) => (
+                      <div
+                        key={`${em.order_ref}-${idx}`}
+                        className="rounded-lg border border-slate-200 dark:border-white/[0.06] px-2.5 py-1.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-semibold truncate">{em.recipient_email}</p>
+                            <p className="text-slate-500 font-mono-num truncate">
+                              {em.order_ref} · {em.provider}
+                            </p>
+                          </div>
+                          <span
+                            className={`font-semibold shrink-0 ${
+                              em.status === 'sent' ? 'text-emerald-500' : 'text-amber-500'
+                            }`}
+                          >
+                            {em.status}
+                          </span>
+                        </div>
+                        {em.error_message && em.status !== 'sent' && (
+                          <p className="text-[10px] text-amber-600 dark:text-amber-400 break-words">
+                            {em.error_message}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Binance Pay / USDT + Pasarelas de Tarjeta */}
+            <section className="lg:col-span-6 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-4">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
+                  <Coins className="h-4 w-4" />
+                </span>
+                <div>
+                  <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                    Binance Pay / USDT y Cobros por Tarjetas
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Binance:{' '}
+                    <strong className={dashboard.binanceConfig?.enabled ? 'text-emerald-500' : 'text-amber-500'}>
+                      {dashboard.binanceConfig?.enabled ? 'Activo' : 'Pendiente'}
+                    </strong>{' '}
+                    · Tarjetas:{' '}
+                    <strong className={dashboard.cardConfig?.enabled ? 'text-emerald-500' : 'text-amber-500'}>
+                      {dashboard.cardConfig?.enabled ? 'Activo' : 'Pendiente'}
+                    </strong>
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label htmlFor="cfg-breb-key" className="block font-semibold mb-1">
+                      Llave Bre-B Colombia
+                    </label>
+                    <input
+                      id="cfg-breb-key"
+                      type="text"
+                      value={brebKeyDraft}
+                      onChange={(e) => setBrebKeyDraft(e.target.value)}
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfg-binance-payid" className="block font-semibold mb-1">
+                      Binance Pay ID
+                    </label>
+                    <input
+                      id="cfg-binance-payid"
+                      type="text"
+                      value={binancePayIdDraft}
+                      onChange={(e) => setBinancePayIdDraft(e.target.value)}
+                      placeholder="Ej: 512345678"
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfg-binance-name" className="block font-semibold mb-1">
+                      Titular Binance
+                    </label>
+                    <input
+                      id="cfg-binance-name"
+                      type="text"
+                      value={binanceNameDraft}
+                      onChange={(e) => setBinanceNameDraft(e.target.value)}
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label htmlFor="cfg-trc20" className="block font-semibold mb-1">
+                      Wallet USDT TRC20
+                    </label>
+                    <input
+                      id="cfg-trc20"
+                      type="text"
+                      value={binanceTrc20Draft}
+                      onChange={(e) => setBinanceTrc20Draft(e.target.value)}
+                      placeholder="T..."
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfg-bep20" className="block font-semibold mb-1">
+                      Wallet USDT BEP20 (BSC)
+                    </label>
+                    <input
+                      id="cfg-bep20"
+                      type="text"
+                      value={binanceBep20Draft}
+                      onChange={(e) => setBinanceBep20Draft(e.target.value)}
+                      placeholder="0x..."
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label htmlFor="cfg-bn-key" className="block font-semibold mb-1">
+                      Binance Pay Merchant API Key (opc.)
+                    </label>
+                    <input
+                      id="cfg-bn-key"
+                      type="password"
+                      value={binanceApiKeyDraft}
+                      onChange={(e) => setBinanceApiKeyDraft(e.target.value)}
+                      placeholder={dashboard.binanceConfig?.apiConfigured ? 'Configurada' : 'Opcional'}
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfg-bn-sec" className="block font-semibold mb-1">
+                      Binance Pay Merchant Secret (opc.)
+                    </label>
+                    <input
+                      id="cfg-bn-sec"
+                      type="password"
+                      value={binanceApiSecretDraft}
+                      onChange={(e) => setBinanceApiSecretDraft(e.target.value)}
+                      placeholder="••••••••"
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-slate-100 dark:border-white/[0.06] space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <CreditCard className="h-4 w-4 text-blue-500" />
+                    <span className="font-semibold">Pasarela de Tarjetas (Crédito / Débito)</span>
+                  </div>
+
+                  <div>
+                    <label htmlFor="cfg-card-gw" className="block font-semibold mb-1">
+                      Pasarela preferida
+                    </label>
+                    <select
+                      id="cfg-card-gw"
+                      value={cardProviderDraft}
+                      onChange={(e) => setCardProviderDraft(e.target.value)}
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs"
+                    >
+                      <option value="auto">Automática (Wompi en COP / MercadoPago o Stripe en LATAM)</option>
+                      <option value="stripe">Stripe Checkout (Internacional)</option>
+                      <option value="mercadopago">Mercado Pago (LATAM)</option>
+                      <option value="wompi">Wompi (Colombia COP)</option>
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="cfg-stripe-sk" className="block font-semibold mb-1">
+                        Stripe Secret Key{' '}
+                        {dashboard.cardConfig?.stripeConfigured && (
+                          <span className="text-emerald-500 font-normal">(activa)</span>
+                        )}
+                      </label>
+                      <input
+                        id="cfg-stripe-sk"
+                        type="password"
+                        value={stripeSecretDraft}
+                        onChange={(e) => setStripeSecretDraft(e.target.value)}
+                        placeholder="sk_live_... / sk_test_..."
+                        className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="cfg-stripe-wh" className="block font-semibold mb-1">
+                        Stripe Webhook Secret (opc.)
+                      </label>
+                      <input
+                        id="cfg-stripe-wh"
+                        type="password"
+                        value={stripeWebhookDraft}
+                        onChange={(e) => setStripeWebhookDraft(e.target.value)}
+                        placeholder="whsec_..."
+                        className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="cfg-wompi-pub" className="block font-semibold mb-1">
+                        Wompi Public Key{' '}
+                        {dashboard.cardConfig?.wompiConfigured && (
+                          <span className="text-emerald-500 font-normal">(activa)</span>
+                        )}
+                      </label>
+                      <input
+                        id="cfg-wompi-pub"
+                        type="text"
+                        value={wompiPublicDraft}
+                        onChange={(e) => setWompiPublicDraft(e.target.value)}
+                        placeholder="pub_prod_..."
+                        className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="cfg-wompi-int" className="block font-semibold mb-1">
+                        Wompi Integrity Secret
+                      </label>
+                      <input
+                        id="cfg-wompi-int"
+                        type="password"
+                        value={wompiIntegrityDraft}
+                        onChange={(e) => setWompiIntegrityDraft(e.target.value)}
+                        placeholder="prod_integrity_..."
+                        className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="cfg-mp-tok" className="block font-semibold">
+                        Mercado Pago Access Token{' '}
+                        {dashboard.cardConfig?.mercadopagoConfigured && (
+                          <span className="text-emerald-500 font-normal">(activo)</span>
+                        )}
+                      </label>
+                      {dashboard.cardConfig?.mercadopagoInvalidReason && (
+                        <button
+                          type="button"
+                          disabled={savingPaymentConfig}
+                          onClick={() => void handleSavePaymentIntegrations(true)}
+                          className="text-[11px] font-semibold text-red-500 underline hover:no-underline"
+                        >
+                          Limpiar valor inválido
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      id="cfg-mp-tok"
+                      type="password"
+                      value={mpAccessTokenDraft}
+                      onChange={(e) => setMpAccessTokenDraft(e.target.value)}
+                      placeholder="APP_USR-... (NO pegues links https:// ni Public Key)"
+                      className="min-h-[38px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      En Mercado Pago Developers → Tu app → Credenciales de producción copia el <strong>Access Token</strong> (empieza por <span className="font-mono-num">APP_USR-</span>).
+                    </p>
+                    {dashboard.cardConfig?.mercadopagoInvalidReason && (
+                      <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-[11px] text-red-600 dark:text-red-300">
+                        {dashboard.cardConfig.mercadopagoInvalidReason}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingPaymentConfig}
+                  onClick={() => void handleSavePaymentIntegrations()}
+                  className="w-full min-h-[42px] rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {savingPaymentConfig
+                    ? 'Guardando pasarelas...'
+                    : 'Guardar Binance, Tarjetas y Bre-B'}
+                </button>
+              </div>
+            </section>
+          </div>
+
+          {/* Tasas LATAM */}
+          <section className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
+                  <Globe className="h-4 w-4" />
+                </span>
+                <div>
+                  <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                    Monedas LATAM y Tasas de Conversión (base USD)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Todos los países escalan automáticamente desde los precios de Colombia garantizando mínimo 12% de margen sobre costo proveedor.
+                    {dashboard.currencies?.updatedAt
+                      ? ` Última sincronización: ${dashboard.currencies.updatedAt.slice(0, 16).replace('T', ' ')}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={refreshingFx}
+                  onClick={() => void handleRefreshLatamFx(false)}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-white/[0.14] px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingFx ? 'animate-spin' : ''}`} />
+                  Actualizar tasas en vivo
+                </button>
+                <button
+                  type="button"
+                  disabled={refreshingFx}
+                  onClick={() => void handleRefreshLatamFx(true)}
+                  className="min-h-[40px] rounded-xl bg-orange-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-60"
+                >
+                  Guardar tasas editadas
+                </button>
+              </div>
+            </div>
+
+            {dashboard.currencies?.countries && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                {dashboard.currencies.countries
+                  .filter((c, idx, arr) => arr.findIndex((x) => x.currency === c.currency) === idx)
+                  .map((c) => (
+                    <div
+                      key={c.currency}
+                      className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] p-2.5 space-y-1 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-bold text-slate-900 dark:text-white">{c.currency}</span>
+                        <span className="text-[10px] text-slate-500 truncate">{c.name}</span>
+                      </div>
+                      <input
+                        type="number"
+                        step="any"
+                        disabled={c.currency === 'USD'}
+                        aria-label={`Tasa USD a ${c.currency}`}
+                        value={fxDrafts[c.currency] ?? String(c.fxRate ?? c.defaultRatePerUsd)}
+                        onChange={(e) =>
+                          setFxDrafts((prev) => ({ ...prev, [c.currency]: e.target.value }))
+                        }
+                        className="min-h-[34px] w-full rounded-lg border border-slate-300 dark:border-white/[0.14] bg-white dark:bg-[#11151E] px-2 font-mono-num text-xs disabled:opacity-60"
+                      />
+                    </div>
+                  ))}
+              </div>
+            )}
+          </section>
         </div>
       )}
 

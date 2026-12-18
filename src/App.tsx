@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import type {
+  BinanceSessionPayload,
+  CardCheckoutPayload,
   CatalogFacets,
   CatalogProduct,
   CatalogResponse,
   OrderDetail,
-  RecentDelivery,
-  RechargeRankingResponse,
   VipSummaryLite,
 } from './types';
 import { apiFetch } from './utils/api';
@@ -14,6 +14,7 @@ import { playTone, setSoundMuted } from './utils/sound';
 import { type AppRoute, LayoutChrome } from './components/LayoutChrome';
 import { useSoundPreferences } from './components/SoundCustomizer';
 import { useAuth } from './contexts/AuthContext';
+import { useCurrency } from './contexts/CurrencyContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { CatalogHome, type CatalogFilterState } from './components/CatalogHome';
 import { CheckoutView, PackageDetailView, PaymentTransferView } from './components/PackageAndCheckout';
@@ -47,8 +48,6 @@ export default function App() {
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingMoreCatalog, setLoadingMoreCatalog] = useState(false);
 
-  const [deliveries, setDeliveries] = useState<RecentDelivery[]>([]);
-  const [rankingData, setRankingData] = useState<RechargeRankingResponse | null>(null);
   const [activeDiscountPct, setActiveDiscountPct] = useState(0);
   const [vipSummary, setVipSummary] = useState<VipSummaryLite | null>(null);
 
@@ -61,7 +60,7 @@ export default function App() {
   } | null>(null);
   const [activePayment, setActivePayment] = useState<{
     order: OrderDetail;
-    mode: 'B';
+    mode: 'B' | 'BINANCE' | 'CARD';
     breb?: {
       key: string;
       qrDataUrl: string;
@@ -69,16 +68,46 @@ export default function App() {
       verificationMessage?: string;
       expiresAt: string;
     };
+    binance?: BinanceSessionPayload;
+    card?: CardCheckoutPayload;
   } | null>(null);
   const [resultOrderRef, setResultOrderRef] = useState<string | null>(null);
 
   // Token Admin estrictamente en memoria React (nunca en localStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const { authReady, authVersion } = useAuth();
+  const { selectedCountry } = useCurrency();
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
+
+  // Manejar retorno de Stripe / Wompi / Mercado Pago / Binance Pay por query params
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const orderRef = params.get('orderRef')?.trim();
+    const paymentReturn = params.get('payment_return')?.trim().toLowerCase();
+    const sessionId = params.get('session_id')?.trim() || params.get('id')?.trim() || params.get('payment_id')?.trim();
+
+    if (!orderRef) return;
+
+    const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+    window.history.replaceState({}, document.title, cleanUrl);
+
+    setResultOrderRef(orderRef);
+    setRoute('result');
+
+    if (paymentReturn && ['stripe', 'wompi', 'mercadopago'].includes(paymentReturn)) {
+      void apiFetch(`/api/orders/${encodeURIComponent(orderRef)}/card/confirm`, {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: paymentReturn,
+          sessionId: sessionId || undefined,
+        }),
+      });
+    }
+  }, []);
 
   const buildCatalogUrl = useCallback(
     (filters: CatalogFilterState, offset: number) => {
@@ -89,11 +118,13 @@ export default function App() {
       if (filters.region && filters.region !== 'Todas') qs.set('region', filters.region);
       if (filters.q.trim()) qs.set('q', filters.q.trim());
       if (filters.sort && filters.sort !== 'recommended') qs.set('sort', filters.sort);
+      qs.set('country', selectedCountry.code);
+      qs.set('currency', selectedCountry.currency);
       qs.set('limit', String(PAGE_SIZE));
       qs.set('offset', String(offset));
       return `/api/catalog?${qs.toString()}`;
     },
-    []
+    [selectedCountry.code, selectedCountry.currency]
   );
 
   const fetchCatalogPage = useCallback(
@@ -127,26 +158,11 @@ export default function App() {
     [buildCatalogUrl]
   );
 
-  const refreshLiveFeeds = useCallback(async () => {
-    const [feedRes, rankRes] = await Promise.all([
-      apiFetch<{ deliveries: RecentDelivery[] }>('/api/recent-deliveries'),
-      apiFetch<RechargeRankingResponse>('/api/rankings/top-recharges'),
-    ]);
-    if (feedRes.ok) {
-      setDeliveries(feedRes.data.deliveries || []);
-    }
-    if (rankRes.ok) {
-      setRankingData(rankRes.data);
-    }
-  }, []);
-
   const loadInitialData = useCallback(async () => {
     setLoadingCatalog(true);
-    const [catRes, redeemRes, feedRes, rankRes, dynRes] = await Promise.all([
+    const [catRes, redeemRes, dynRes] = await Promise.all([
       apiFetch<CatalogResponse>(buildCatalogUrl(catalogFilters, 0)),
       apiFetch<CatalogResponse>('/api/catalog?redeemable=1'),
-      apiFetch<{ deliveries: RecentDelivery[] }>('/api/recent-deliveries'),
-      apiFetch<RechargeRankingResponse>('/api/rankings/top-recharges'),
       apiFetch<{ activeDiscountPct?: number; vipSummary?: VipSummaryLite }>('/api/dynamics/overview'),
     ]);
 
@@ -163,12 +179,6 @@ export default function App() {
     }
     if (redeemRes.ok) {
       setRedeemProducts(redeemRes.data.products || []);
-    }
-    if (feedRes.ok) {
-      setDeliveries(feedRes.data.deliveries || []);
-    }
-    if (rankRes.ok) {
-      setRankingData(rankRes.data);
     }
     if (dynRes.ok) {
       setActiveDiscountPct(dynRes.data.activeDiscountPct || 0);
@@ -207,7 +217,7 @@ export default function App() {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [authReady, authVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [authReady, authVersion, selectedCountry.code]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleChangeCatalogFilters = useCallback(
     (next: CatalogFilterState) => {
@@ -221,33 +231,6 @@ export default function App() {
     if (loadingMoreCatalog || products.length >= catalogTotal) return;
     void fetchCatalogPage(catalogFilters, products.length, true);
   }, [catalogFilters, catalogTotal, fetchCatalogPage, loadingMoreCatalog, products.length]);
-
-  useEffect(() => {
-    if (route === 'home' && authReady) {
-      void refreshLiveFeeds();
-    }
-    const intervalMs = route === 'home' ? 6000 : 12000;
-    const interval = setInterval(() => {
-      void refreshLiveFeeds();
-    }, intervalMs);
-    const onFocus = () => void refreshLiveFeeds();
-    window.addEventListener('focus', onFocus);
-
-    let es: EventSource | null = null;
-    if (typeof EventSource !== 'undefined') {
-      es = new EventSource('/api/live-board/stream');
-      es.addEventListener('live_board_update', () => {
-        void refreshLiveFeeds();
-        void refreshVipAndDiscounts();
-      });
-    }
-
-    return () => {
-      clearInterval(interval);
-      window.removeEventListener('focus', onFocus);
-      if (es) es.close();
-    };
-  }, [authReady, refreshLiveFeeds, refreshVipAndDiscounts, route]);
 
   const navigate = (next: AppRoute) => {
     setRoute(next);
@@ -284,8 +267,6 @@ export default function App() {
             loading={loadingCatalog}
             loadingMore={loadingMoreCatalog}
             autoDeliveryEnabled={autoDeliveryEnabled}
-            deliveries={deliveries}
-            rankingData={rankingData}
             vipSummary={vipSummary}
             onSelectProduct={(prod) => {
               setSelectedProduct(prod);
@@ -328,11 +309,13 @@ export default function App() {
         {route === 'transfer' && activePayment && (
           <PaymentTransferView
             order={activePayment.order}
+            mode={activePayment.mode}
             breb={activePayment.breb}
+            binance={activePayment.binance}
+            card={activePayment.card}
             autoDeliveryEnabled={autoDeliveryEnabled}
             onComplete={(orderRef) => {
               setResultOrderRef(orderRef);
-              void refreshLiveFeeds();
               void refreshVipAndDiscounts();
               navigate('result');
             }}
@@ -362,7 +345,6 @@ export default function App() {
             products={redeemProducts.length > 0 ? redeemProducts : products}
             onRedeemed={(orderRef) => {
               setResultOrderRef(orderRef);
-              void refreshLiveFeeds();
               navigate('result');
             }}
           />
@@ -373,7 +355,6 @@ export default function App() {
             initialOrderRef={route === 'result' ? resultOrderRef : null}
             onGoCatalog={() => navigate('home')}
             onOrderCompleted={() => {
-              void refreshLiveFeeds();
               void refreshVipAndDiscounts();
             }}
           />
@@ -397,7 +378,6 @@ export default function App() {
             onSetAdminToken={setAdminToken}
             onCatalogUpdated={() => {
               void loadInitialData();
-              void refreshLiveFeeds();
             }}
           />
         )}

@@ -88,6 +88,8 @@ export function VipLoyaltyView({
   const [claimingKey, setClaimingKey] = useState<string | null>(null);
   const [selectedSimPackIdx, setSelectedSimPackIdx] = useState(2);
   const [accPlayerId, setAccPlayerId] = useState('');
+  const [accPlayerNick, setAccPlayerNick] = useState<string | null>(null);
+  const [accLookupLoading, setAccLookupLoading] = useState(false);
 
   const loadVipOverview = useCallback(async () => {
     const res = await apiFetch<VipOverview>('/api/vip/overview');
@@ -104,6 +106,33 @@ export function VipLoyaltyView({
     if (!authReady) return;
     void loadVipOverview();
   }, [authReady, authVersion, loadVipOverview]);
+
+  useEffect(() => {
+    const clean = accPlayerId.replace(/\D+/g, '').trim();
+    if (clean.length < 6 || clean.length > 16) {
+      setAccPlayerNick(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setAccLookupLoading(true);
+      const res = await apiFetch<{ found?: boolean; playerName?: string | null }>('/api/players/validate', {
+        method: 'POST',
+        body: JSON.stringify({ brand: 'Free Fire', playerId: clean }),
+      });
+      if (cancelled) return;
+      setAccLookupLoading(false);
+      if (res.ok && res.data.found && res.data.playerName) {
+        setAccPlayerNick(res.data.playerName);
+      } else {
+        setAccPlayerNick(null);
+      }
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [accPlayerId]);
 
   const handleClaimAccumulated = async () => {
     if (claimingKey) return;
@@ -473,9 +502,19 @@ export function VipLoyaltyView({
                 inputMode="numeric"
                 value={accPlayerId}
                 onChange={(e) => setAccPlayerId(e.target.value.replace(/\D+/g, '').slice(0, 16))}
-                placeholder="Ej: 1948273610"
+                placeholder="Pega tu ID Free Fire (ej: 2379867405)"
                 className="w-full min-h-[46px] rounded-xl border border-slate-300 dark:border-white/[0.12] bg-slate-50 dark:bg-[#090B10] px-4 text-sm font-mono-num text-slate-900 dark:text-white focus:border-sky-500 focus:outline-none"
               />
+              {accLookupLoading && (
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Buscando nombre del jugador...
+                </p>
+              )}
+              {accPlayerNick && !accLookupLoading && (
+                <p className="mt-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                  Jugador: <span className="font-bold">{accPlayerNick}</span>
+                </p>
+              )}
             </div>
 
             {data.accumulatedRecharge.unlocked ? (

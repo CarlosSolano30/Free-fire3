@@ -180,8 +180,8 @@ export async function askSupportBot(params: {
       reply:
         `Solo aceptamos pago directo por Bre-B a la llave oficial ${brebKey} (desde Nequi, Bancolombia, Daviplata o cualquier banco en Colombia):\n` +
         `1. Elige tu juego o tarjeta de regalo y confirma tu ID de cuenta (si aplica).\n` +
-        `2. Escanea el QR Bre-B o transfiere el monto exacto en COP a ${brebKey} colocando en la nota el mensaje aleatorio de verificación asignado a tu orden.\n` +
-        `3. Sube la captura o PDF del comprobante (máx. 5 MB): la página analiza el monto y el mensaje aleatorio y, si coinciden, acepta y acredita tu pedido automáticamente al instante.\n` +
+        `2. Escanea el QR Bre-B o transfiere el monto exacto en COP a la llave ${brebKey}.\n` +
+        `3. Sube la captura o PDF del comprobante (máx. 5 MB): la página verifica automáticamente que coincidan la llave ${brebKey} y el precio en COP para acreditar tu pedido al instante.\n` +
         `¿Tienes algún inconveniente con tu pago? Escríbenos a soporte@booyahdrop.com.`,
     };
   }
@@ -314,7 +314,7 @@ export async function askSupportBot(params: {
       reply:
         `• Ganas Fichas con compras completadas, racha diaria, ruleta gratis (cada 24 h), minijuegos y misiones de TikTok (@free.fire.diamon7).\n` +
         `• El canje directo por diamantes inicia desde ${minRedeemCoins.toLocaleString('es-CO')} Fichas en la pestaña "Canje".\n` +
-        `• El Ranking en vivo de la página principal muestra los jugadores con más diamantes recargados en tiempo real.`,
+        `• También acumulas recargas en el Club VIP para desbloquear premios y ruletas exclusivas.`,
     };
   }
 

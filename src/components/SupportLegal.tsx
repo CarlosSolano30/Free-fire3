@@ -156,7 +156,7 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
                   Trazabilidad de pago y entrega
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
-                  Cada compra genera un código único (<span className="font-mono-num font-semibold">BD-...</span>) y un mensaje de verificación aleatorio, se paga por Bre-B a <span className="font-mono-num font-semibold">@CSO881</span>, se valida automáticamente con análisis del comprobante y queda registrada en tu <strong>Historial ID</strong>. Atención directa en{' '}
+                  Cada compra genera un código único (<span className="font-mono-num font-semibold">BD-...</span>), se paga por Bre-B a <span className="font-mono-num font-semibold">@CSO881</span>, se valida automáticamente verificando la llave y el monto del comprobante y queda registrada en tu <strong>Historial ID</strong>. Atención directa en{' '}
                   <a href={`mailto:${OFFICIAL_SUPPORT_EMAIL}`} className="font-mono-num font-semibold text-orange-500 hover:underline">
                     {OFFICIAL_SUPPORT_EMAIL}
                   </a>.
@@ -180,7 +180,7 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
                 ¿Cuánto tarda en llegar mi recarga de Free Fire o tarjeta digital?
               </h3>
               <p className="mt-1">
-                Al transferir por Bre-B a la llave oficial @CSO881 incluyendo el mensaje aleatorio de verificación en la nota/concepto, la página analiza tu comprobante y, si el monto y el mensaje coinciden, aprueba y despacha tu pedido automáticamente en segundos.
+                Al transferir por Bre-B a la llave oficial @CSO881 y subir tu comprobante, la plataforma verifica automáticamente que coincidan la llave y el precio exacto en COP para aprobar y despachar tu pedido en segundos.
               </p>
             </div>
             <div>
@@ -188,7 +188,7 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
                 ¿Necesito ingresar mi correo o número telefónico para recargar?
               </h3>
               <p className="mt-1">
-                No. Solo necesitas verificar tu ID numérico de jugador para confirmar tu cuenta, transferir por Bre-B con el mensaje de verificación y adjuntar tu comprobante.
+                No. Solo necesitas verificar tu ID de jugador para confirmar tu cuenta, transferir por Bre-B a la llave @CSO881 y adjuntar tu comprobante.
               </p>
             </div>
             <div>
@@ -283,7 +283,7 @@ export function SupportLegalView({ initialTab = 'faq' }: SupportLegalProps) {
                   @CSO881
                 </p>
                 <p className="text-xs text-slate-600 dark:text-slate-300">
-                  Incluye siempre tu mensaje aleatorio de verificación al realizar tu transferencia para acreditación automática.
+                  Transfiere el monto exacto en COP a esta llave y sube tu comprobante para acreditación automática.
                 </p>
               </div>
             </div>

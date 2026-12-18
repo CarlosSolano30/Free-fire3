@@ -1,9 +1,17 @@
 import crypto from 'node:crypto';
 import { ulid } from 'ulid';
 import { getSessionSecret } from './auth.ts';
-import { appendCoinsLedger, currentPeriodKey, db, ensureWallet, recordAuditLog } from './db.ts';
+import {
+  appendCoinsLedger,
+  currentPeriodKey,
+  db,
+  ensureWallet,
+  getUserNotificationEmail,
+  recordAuditLog,
+} from './db.ts';
 import { createAdminNotification } from './notifications.ts';
 import { deliverOrderToProvider } from './orchestrator.ts';
+import { getCachedPlayerNickname } from './playerLookup.ts';
 
 export type VipTierId = 'bronze' | 'silver' | 'gold' | 'platinum' | 'diamond';
 export type VipWheelType = 'weekly' | 'elite';
@@ -282,6 +290,7 @@ export function resolveUserPlayerTarget(
 ): { playerId: string; nick: string } | null {
   const cleanedInput = String(providedPlayerId || '').replace(/\D+/g, '').trim();
   if (/^\d{5,16}$/.test(cleanedInput)) {
+    const cached = getCachedPlayerNickname('Free Fire', cleanedInput);
     const orderNick = db
       .prepare(
         `SELECT nick_verificado FROM orders
@@ -291,8 +300,25 @@ export function resolveUserPlayerTarget(
       .get(cleanedInput) as { nick_verificado: string } | undefined;
     return {
       playerId: cleanedInput,
-      nick: orderNick?.nick_verificado || `Jugador ${cleanedInput.slice(-4)}`,
+      nick: cached?.nickname || orderNick?.nick_verificado || `Jugador ${cleanedInput.slice(-4)}`,
     };
+  }
+
+  if (userId.startsWith('fb_')) {
+    const gp = db
+      .prepare(
+        `SELECT favorite_player_id, favorite_nick, display_name FROM google_profiles WHERE user_id = ?`
+      )
+      .get(userId) as
+      | { favorite_player_id: string; favorite_nick: string; display_name: string }
+      | undefined;
+    const pid = String(gp?.favorite_player_id || '').replace(/\D+/g, '').trim();
+    if (/^\d{5,16}$/.test(pid)) {
+      return {
+        playerId: pid,
+        nick: gp?.favorite_nick || gp?.display_name || `Jugador ${pid.slice(-4)}`,
+      };
+    }
   }
 
   if (userId.startsWith('acct_')) {
@@ -605,11 +631,13 @@ async function dispatchVipDiamondOrder(params: {
   const now = new Date().toISOString();
   const orderRef = `BD-VIP-${ulid()}`;
 
+  const customerEmail: string | null = getUserNotificationEmail(params.userId);
+
   db.prepare(
     `INSERT INTO orders (
       id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop,
-      metodo_pago, origen, estado, discount_pct, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 0, 'vip_premio', 'canje', 'paid', 0, ?, ?)`
+      metodo_pago, origen, estado, customer_email, discount_pct, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, 'vip_premio', 'canje', 'paid', ?, 0, ?, ?)`
   ).run(
     ulid(),
     orderRef,
@@ -617,6 +645,7 @@ async function dispatchVipDiamondOrder(params: {
     params.playerId,
     params.nickVerificado,
     effectiveProductId,
+    customerEmail,
     now,
     now
   );

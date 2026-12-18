@@ -410,6 +410,39 @@ export function initDatabase() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_vip_diamond_rewards_user ON vip_diamond_rewards(user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS player_nick_cache (
+      cache_key TEXT PRIMARY KEY,
+      brand TEXT NOT NULL,
+      player_id TEXT NOT NULL,
+      zone_id TEXT NOT NULL DEFAULT '',
+      nickname TEXT NOT NULL,
+      source TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS email_notifications (
+      id TEXT PRIMARY KEY,
+      order_ref TEXT NOT NULL,
+      recipient_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      status TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      error_message TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_email_notifications_order ON email_notifications(order_ref, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS google_profiles (
+      user_id TEXT PRIMARY KEY,
+      firebase_uid TEXT NOT NULL,
+      email TEXT NOT NULL,
+      display_name TEXT NOT NULL DEFAULT '',
+      favorite_player_id TEXT NOT NULL DEFAULT '',
+      favorite_nick TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
   `);
 
   const now = new Date().toISOString();
@@ -419,7 +452,16 @@ export function initDatabase() {
     ['usd_cop_rate', String(process.env.USD_COP_RATE || 3500)],
     ['default_margin_pct', String(process.env.DEFAULT_MARGIN_PCT || 16)],
     ['payment_gateway', String(process.env.PAYMENT_GATEWAY_PROVIDER || 'wompi')],
+    ['card_gateway_provider', String(process.env.CARD_GATEWAY_PROVIDER || 'auto')],
     ['breb_key', String(process.env.BREB_KEY || '@CSO881')],
+    ['binance_pay_id', String(process.env.BINANCE_PAY_ID || '')],
+    ['binance_account_name', String(process.env.BINANCE_ACCOUNT_NAME || 'BooyahDrop')],
+    ['binance_usdt_trc20', String(process.env.BINANCE_USDT_TRC20 || '')],
+    ['binance_usdt_bep20', String(process.env.BINANCE_USDT_BEP20 || '')],
+    ['email_from', String(process.env.EMAIL_FROM || 'BooyahDrop <soporte@booyahdrop.com>')],
+    ['smtp_host', String(process.env.SMTP_HOST || '')],
+    ['smtp_port', String(process.env.SMTP_PORT || '587')],
+    ['smtp_user', String(process.env.SMTP_USER || '')],
     ['dynamics_paused', '0'],
     ['coin_value_cop', '2'], // 1 Ficha ≈ 2 COP de presupuesto de premios
     ['min_redeem_coins', '1500'], // Mínimo de canje en Fichas (evita canje fácil con solo misiones)
@@ -477,6 +519,12 @@ export function initDatabase() {
     `ALTER TABLE orders ADD COLUMN proof_hash TEXT;`,
     `ALTER TABLE orders ADD COLUMN verification_message TEXT;`,
     `ALTER TABLE orders ADD COLUMN proof_analysis TEXT;`,
+    `ALTER TABLE orders ADD COLUMN currency TEXT NOT NULL DEFAULT 'COP';`,
+    `ALTER TABLE orders ADD COLUMN monto_local REAL NOT NULL DEFAULT 0;`,
+    `ALTER TABLE orders ADD COLUMN monto_usdt REAL NOT NULL DEFAULT 0;`,
+    `ALTER TABLE orders ADD COLUMN fx_rate REAL NOT NULL DEFAULT 1;`,
+    `ALTER TABLE orders ADD COLUMN country_code TEXT NOT NULL DEFAULT 'CO';`,
+    `ALTER TABLE orders ADD COLUMN external_checkout_url TEXT;`,
   ]) {
     try {
       db.exec(ddl);
@@ -1494,11 +1542,19 @@ export function mergeGuestAccountToFirebaseUser(
       .get(guestUserId) as { saldo: number } | undefined;
     const guestSaldo = Math.max(0, guestWallet?.saldo || 0);
 
-    // 1. Transferir órdenes del invitado
+    // 1. Transferir órdenes del invitado y asociar el correo de cuenta si la orden no tenía correo
     const ordersUpdate = db
       .prepare(`UPDATE orders SET user_id = ?, updated_at = ? WHERE user_id = ?`)
       .run(targetUserId, now, guestUserId);
     const mergedOrders = Number(ordersUpdate.changes || 0);
+
+    const targetAccountEmail = getUserNotificationEmail(targetUserId);
+    if (targetAccountEmail) {
+      db.prepare(
+        `UPDATE orders SET customer_email = ?, updated_at = ?
+         WHERE user_id = ? AND (customer_email IS NULL OR TRIM(customer_email) = '')`
+      ).run(targetAccountEmail, now, targetUserId);
+    }
 
     // 2. Transferir descuentos sin usar
     db.prepare(`UPDATE user_discounts SET user_id = ? WHERE user_id = ?`).run(targetUserId, guestUserId);
@@ -1649,3 +1705,108 @@ export function mergeGuestAccountToFirebaseUser(
     return { ok: false, alreadyMerged: false, mergedFichas: 0, mergedOrders: 0 };
   }
 }
+
+export function upsertGoogleProfile(params: {
+  firebaseUid: string;
+  email?: string | null;
+  displayName?: string | null;
+  favoritePlayerId?: string | null;
+  favoriteNick?: string | null;
+}) {
+  const cleanUid = String(params.firebaseUid || '').trim();
+  if (!cleanUid) return;
+  const userId = `fb_${cleanUid}`;
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare(
+      `SELECT email, display_name, favorite_player_id, favorite_nick FROM google_profiles WHERE user_id = ?`
+    )
+    .get(userId) as
+    | {
+        email: string;
+        display_name: string;
+        favorite_player_id: string;
+        favorite_nick: string;
+      }
+    | undefined;
+
+  const email = (params.email ?? existing?.email ?? '').trim().toLowerCase();
+  const displayName = (params.displayName ?? existing?.display_name ?? email.split('@')[0] ?? 'Jugador')
+    .trim()
+    .slice(0, 120);
+  const favPid =
+    params.favoritePlayerId !== undefined && params.favoritePlayerId !== null
+      ? params.favoritePlayerId.replace(/\D+/g, '').slice(0, 16)
+      : existing?.favorite_player_id || '';
+  const favNick =
+    params.favoriteNick !== undefined && params.favoriteNick !== null
+      ? params.favoriteNick.trim().slice(0, 64)
+      : existing?.favorite_nick || '';
+
+  db.prepare(
+    `INSERT INTO google_profiles (
+       user_id, firebase_uid, email, display_name, favorite_player_id, favorite_nick, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       email = CASE WHEN excluded.email != '' THEN excluded.email ELSE google_profiles.email END,
+       display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE google_profiles.display_name END,
+       favorite_player_id = CASE WHEN excluded.favorite_player_id != '' THEN excluded.favorite_player_id ELSE google_profiles.favorite_player_id END,
+       favorite_nick = CASE WHEN excluded.favorite_nick != '' THEN excluded.favorite_nick ELSE google_profiles.favorite_nick END,
+       updated_at = excluded.updated_at`
+  ).run(userId, cleanUid, email, displayName, favPid, favNick, now);
+}
+
+export function getGoogleProfileByUserId(userId: string): {
+  user_id: string;
+  firebase_uid: string;
+  email: string;
+  display_name: string;
+  favorite_player_id: string;
+  favorite_nick: string;
+} | null {
+  try {
+    const row = db
+      .prepare(
+        `SELECT user_id, firebase_uid, email, display_name, favorite_player_id, favorite_nick
+         FROM google_profiles WHERE user_id = ?`
+      )
+      .get(userId) as
+      | {
+          user_id: string;
+          firebase_uid: string;
+          email: string;
+          display_name: string;
+          favorite_player_id: string;
+          favorite_nick: string;
+        }
+      | undefined;
+    return row || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getUserNotificationEmail(userId: string): string | null {
+  const isValid = (val?: string | null) => {
+    if (!val) return false;
+    const trimmed = val.trim().toLowerCase();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed) && !trimmed.endsWith('@booyahdrop.local');
+  };
+
+  if (userId.startsWith('fb_')) {
+    const gp = getGoogleProfileByUserId(userId);
+    if (gp && isValid(gp.email)) return gp.email.trim().toLowerCase();
+  }
+  if (userId.startsWith('acct_')) {
+    try {
+      const acct = db
+        .prepare(`SELECT email FROM user_accounts WHERE id = ?`)
+        .get(userId.slice(5)) as { email: string } | undefined;
+      if (acct && isValid(acct.email)) return acct.email.trim().toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+

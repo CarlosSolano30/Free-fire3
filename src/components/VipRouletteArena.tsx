@@ -191,6 +191,8 @@ export function VipRouletteArena({
   const [hoverTilt, setHoverTilt] = useState<{ rx: number; ry: number }>({ rx: 0, ry: 0 });
   const [resultText, setResultText] = useState<string | null>(null);
   const [playerIdInput, setPlayerIdInput] = useState(vipOverview.suggestedPlayerId || '');
+  const [playerNick, setPlayerNick] = useState<string | null>(null);
+  const [nickLoading, setNickLoading] = useState(false);
   const [deliveringId, setDeliveringId] = useState<string | null>(null);
 
   const wheelStageRef = useRef<HTMLDivElement | null>(null);
@@ -212,6 +214,33 @@ export function VipRouletteArena({
       setPlayerIdInput(vipOverview.suggestedPlayerId);
     }
   }, [vipOverview.suggestedPlayerId, playerIdInput]);
+
+  useEffect(() => {
+    const clean = playerIdInput.replace(/\D+/g, '').trim();
+    if (clean.length < 6 || clean.length > 16) {
+      setPlayerNick(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setNickLoading(true);
+      const res = await apiFetch<{ found?: boolean; playerName?: string | null }>('/api/players/validate', {
+        method: 'POST',
+        body: JSON.stringify({ brand: 'Free Fire', playerId: clean }),
+      });
+      if (cancelled) return;
+      setNickLoading(false);
+      if (res.ok && res.data.found && res.data.playerName) {
+        setPlayerNick(res.data.playerName);
+      } else {
+        setPlayerNick(null);
+      }
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [playerIdInput]);
 
   const { vipRoulettes, walletBalance, diamondRewards } = vipOverview;
   const segments: VipRouletteSegment[] =
@@ -774,7 +803,7 @@ export function VipRouletteArena({
                 inputMode="numeric"
                 value={playerIdInput}
                 onChange={(e) => setPlayerIdInput(e.target.value.replace(/\D+/g, '').slice(0, 16))}
-                placeholder="Ej: 1948273610"
+                placeholder="Pega tu ID Free Fire (ej: 2379867405)"
                 className="flex-1 min-h-[46px] rounded-xl border border-slate-300 dark:border-white/[0.12] bg-slate-50 dark:bg-[#090B10] px-4 text-sm font-mono-num text-slate-900 dark:text-white focus:border-sky-500 focus:outline-none"
               />
               <button
@@ -801,6 +830,16 @@ export function VipRouletteArena({
                   : 'Girar Ruleta VIP gratis'}
               </button>
             </div>
+            {nickLoading && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Buscando nombre del jugador...
+              </p>
+            )}
+            {playerNick && !nickLoading && (
+              <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                Jugador confirmado: <span className="font-bold">{playerNick}</span>
+              </p>
+            )}
             {vipRoulettes.unlocked && (
               <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                 <Clock className="h-3.5 w-3.5 shrink-0" />

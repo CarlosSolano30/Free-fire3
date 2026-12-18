@@ -1,5 +1,5 @@
 import type { OrderDetail } from '../types';
-import { formatCop } from './api';
+import { formatOrderAmount } from './api';
 
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
@@ -34,8 +34,15 @@ export function buildPaymentProofSummary(
   order: OrderDetail,
   extra?: { brebKey?: string; proofFileName?: string | null }
 ): string {
-  const methodLabel = order.origen === 'canje' ? 'Canje interno de Fichas' : `Bre-B (${extra?.brebKey || '@CSO881'})`;
-  const amountLabel = order.origen === 'canje' ? 'Canje de Fichas' : formatCop(order.monto_cop);
+  const methodLabel =
+    order.origen === 'canje'
+      ? 'Canje interno de Fichas'
+      : order.metodo_pago === 'binance_pay'
+      ? 'Binance Pay / USDT'
+      : order.metodo_pago === 'card_checkout'
+      ? 'Tarjeta Crédito / Débito'
+      : `Bre-B (${extra?.brebKey || '@CSO881'})`;
+  const amountLabel = formatOrderAmount(order);
   const lines = [
     'Comprobante de pago · BooyahDrop',
     `Orden: ${order.order_ref}`,
@@ -46,9 +53,6 @@ export function buildPaymentProofSummary(
     `Estado: ${order.estado}`,
   ];
 
-  if (order.verification_message) {
-    lines.push(`Mensaje verificación: ${order.verification_message}`);
-  }
   if (order.provider_order_id) {
     lines.push(`Despacho: ${order.provider_order_id}`);
   }

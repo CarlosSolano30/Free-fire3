@@ -44,12 +44,70 @@ export function getCustomerUserId(): string {
   }
 }
 
+const CURRENCY_META: Record<string, { symbol: string; locale: string; decimals: number }> = {
+  COP: { symbol: '$', locale: 'es-CO', decimals: 0 },
+  MXN: { symbol: 'MX$', locale: 'es-MX', decimals: 0 },
+  PEN: { symbol: 'S/', locale: 'es-PE', decimals: 2 },
+  CLP: { symbol: 'CLP$', locale: 'es-CL', decimals: 0 },
+  ARS: { symbol: 'ARS$', locale: 'es-AR', decimals: 0 },
+  USD: { symbol: 'US$', locale: 'es-EC', decimals: 2 },
+  USDT: { symbol: '', locale: 'en-US', decimals: 2 },
+  DOP: { symbol: 'RD$', locale: 'es-DO', decimals: 0 },
+  GTQ: { symbol: 'Q', locale: 'es-GT', decimals: 0 },
+  CRC: { symbol: '₡', locale: 'es-CR', decimals: 0 },
+  HNL: { symbol: 'L', locale: 'es-HN', decimals: 0 },
+  NIO: { symbol: 'C$', locale: 'es-NI', decimals: 0 },
+  PYG: { symbol: '₲', locale: 'es-PY', decimals: 0 },
+  UYU: { symbol: '$U', locale: 'es-UY', decimals: 0 },
+  BOB: { symbol: 'Bs', locale: 'es-BO', decimals: 2 },
+  BRL: { symbol: 'R$', locale: 'pt-BR', decimals: 2 },
+};
+
 export function formatCop(amount: number): string {
   return new Intl.NumberFormat('es-CO', {
     style: 'currency',
     currency: 'COP',
     maximumFractionDigits: 0,
   }).format(amount);
+}
+
+export function formatCurrencyAmount(
+  amount: number,
+  currency = 'COP',
+  localeOverride?: string
+): string {
+  const upper = (currency || 'COP').toUpperCase();
+  const meta = CURRENCY_META[upper] || { symbol: upper, locale: 'es-CO', decimals: 2 };
+  const locale = localeOverride || meta.locale;
+  const formatted = new Intl.NumberFormat(locale, {
+    minimumFractionDigits: meta.decimals,
+    maximumFractionDigits: meta.decimals,
+  }).format(Number(amount || 0));
+
+  if (upper === 'USDT') {
+    return `${formatted} USDT`;
+  }
+  return `${meta.symbol} ${formatted} ${upper}`.replace(/\s+/g, ' ').trim();
+}
+
+export function formatOrderAmount(order: {
+  origen?: string;
+  metodo_pago?: string;
+  monto_cop: number;
+  monto_local?: number | null;
+  monto_usdt?: number | null;
+  currency?: string | null;
+}): string {
+  if (order.origen === 'canje') return 'Canje de Fichas';
+  if (order.metodo_pago === 'binance_pay' && order.monto_usdt && order.monto_usdt > 0) {
+    return `${Number(order.monto_usdt).toFixed(2)} USDT`;
+  }
+  const cur = (order.currency || 'COP').toUpperCase();
+  const val =
+    typeof order.monto_local === 'number' && order.monto_local > 0
+      ? order.monto_local
+      : order.monto_cop;
+  return formatCurrencyAmount(val, cur);
 }
 
 export async function apiFetch<T>(
@@ -89,6 +147,30 @@ export async function apiFetch<T>(
   try {
     const res = await fetch(url, { ...options, headers });
     const json = (await res.json().catch(() => ({}))) as T;
+
+    if (typeof window !== 'undefined' && res.ok && !url.startsWith('/api/auth/me')) {
+      const payload = json as Record<string, unknown> | null;
+      const directBalance =
+        payload && typeof payload === 'object' && typeof payload.walletBalance === 'number'
+          ? payload.walletBalance
+          : undefined;
+      const method = (options.method || 'GET').toUpperCase();
+      const mutatesWallet =
+        method !== 'GET' &&
+        (url.startsWith('/api/dynamics/') ||
+          url.startsWith('/api/vip/') ||
+          url.startsWith('/api/redeem') ||
+          url.startsWith('/api/orders'));
+
+      if (directBalance !== undefined || mutatesWallet) {
+        window.dispatchEvent(
+          new CustomEvent('booyahdrop:wallet-updated', {
+            detail: { walletBalance: directBalance },
+          })
+        );
+      }
+    }
+
     return { ok: res.ok, status: res.status, data: json };
   } catch {
     return {

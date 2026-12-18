@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, CheckCircle2, Clock, Coins, Copy, History, Search, ShieldAlert, XCircle } from 'lucide-react';
 import type { CatalogProduct, DynamicsOverview, OrderDetail } from '../types';
-import { apiFetch, formatCop } from '../utils/api';
+import { apiFetch, formatOrderAmount } from '../utils/api';
 import { copyToClipboard } from '../utils/clipboard';
 import { fireDeliveryConfetti, formatRelativeTimeEs } from '../utils/celebration';
 import { playRechargeSuccessSound, playTone } from '../utils/sound';
@@ -21,9 +21,12 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
   const [overview, setOverview] = useState<DynamicsOverview | null>(null);
   const [playerId, setPlayerId] = useState('');
   const [verifiedNick, setVerifiedNick] = useState<string | null>(null);
+  const [nickLookupMode, setNickLookupMode] = useState<'verified' | 'manual'>('verified');
   const [verifying, setVerifying] = useState(false);
   const [redeemingId, setRedeemingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lastAutoIdRef = useRef('');
+  const lookupSeqRef = useRef(0);
 
   const loadOverview = useCallback(async () => {
     const res = await apiFetch<DynamicsOverview>('/api/dynamics/overview');
@@ -43,34 +46,67 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
 
   const redeemable = products.filter((p) => p.redemption_coins !== null && p.redemption_coins > 0);
 
+  const runLookup = useCallback(
+    async (rawId: string, options?: { silent?: boolean; force?: boolean }) => {
+      const clean = rawId.replace(/\D+/g, '').trim();
+      if (!/^\d{5,16}$/.test(clean)) {
+        if (!options?.silent) {
+          setErrorMsg('Ingresa un ID numérico válido de Free Fire.');
+          playTone('error');
+        }
+        return;
+      }
+      if (!options?.force && lastAutoIdRef.current === clean && verifiedNick) return;
+
+      const seq = ++lookupSeqRef.current;
+      lastAutoIdRef.current = clean;
+      setErrorMsg(null);
+      setVerifying(true);
+      const { ok, data } = await apiFetch<{
+        valid?: boolean;
+        playerName?: string | null;
+        nickLookupMode?: 'verified' | 'manual' | string;
+        error?: string;
+      }>('/api/players/validate', {
+        method: 'POST',
+        body: JSON.stringify({ brand: 'Free Fire', playerId: clean }),
+      });
+      if (seq !== lookupSeqRef.current) return;
+      setVerifying(false);
+      if (!ok || !data.valid || !data.playerName) {
+        setVerifiedNick(null);
+        setErrorMsg(data.error || 'ID no encontrado.');
+        if (!options?.silent) playTone('error');
+        return;
+      }
+      const mode = data.nickLookupMode === 'manual' ? 'manual' : 'verified';
+      setNickLookupMode(mode);
+      setVerifiedNick(data.playerName);
+      if (!options?.silent || mode === 'verified') {
+        playTone('success');
+      }
+      if (mode === 'verified') {
+        void saveFavoritePlayer(clean, data.playerName);
+      }
+    },
+    [saveFavoritePlayer, verifiedNick]
+  );
+
+  useEffect(() => {
+    const clean = playerId.replace(/\D+/g, '').trim();
+    if (clean.length < 6 || clean.length > 16) return;
+    if (lastAutoIdRef.current === clean) return;
+    const timer = window.setTimeout(() => {
+      void runLookup(clean, { silent: true });
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [playerId, runLookup]);
+
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMsg(null);
-    setVerifiedNick(null);
     const clean = playerId.replace(/\D+/g, '').trim();
-    if (!/^\d{5,16}$/.test(clean)) {
-      setErrorMsg('Ingresa un ID numérico válido de Free Fire.');
-      playTone('error');
-      return;
-    }
     setPlayerId(clean);
-    setVerifying(true);
-    const { ok, data } = await apiFetch<{ valid?: boolean; playerName?: string | null; error?: string }>(
-      '/api/players/validate',
-      {
-        method: 'POST',
-        body: JSON.stringify({ playerId: clean }),
-      }
-    );
-    setVerifying(false);
-    if (!ok || !data.valid || !data.playerName) {
-      setErrorMsg(data.error || 'ID no encontrado.');
-      playTone('error');
-      return;
-    }
-    setVerifiedNick(data.playerName);
-    playTone('success');
-    void saveFavoritePlayer(clean, data.playerName);
+    await runLookup(clean, { silent: false, force: true });
   };
 
   const handleRedeem = async (product: CatalogProduct) => {
@@ -155,11 +191,23 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
           <input
             type="text"
             inputMode="numeric"
-            placeholder="Ingresa tu ID Free Fire (ej: 2379867405)"
+            placeholder="Pega tu ID Free Fire (ej: 2379867405)"
             value={playerId}
             onChange={(e) => {
-              setPlayerId(e.target.value);
-              setVerifiedNick(null);
+              const cleaned = e.target.value.replace(/\D+/g, '').slice(0, 16);
+              setPlayerId(cleaned);
+              if (cleaned !== lastAutoIdRef.current) {
+                setVerifiedNick(null);
+                lastAutoIdRef.current = '';
+              }
+            }}
+            onPaste={(e) => {
+              const pasted = e.clipboardData.getData('text').replace(/\D+/g, '').slice(0, 16);
+              if (pasted.length >= 5) {
+                e.preventDefault();
+                setPlayerId(pasted);
+                void runLookup(pasted, { silent: false, force: true });
+              }
             }}
             className="min-h-[46px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-4 font-mono-num text-sm focus:border-blue-500 focus:outline-none"
           />
@@ -168,12 +216,18 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
             disabled={verifying}
             className="min-h-[46px] rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
           >
-            {verifying ? 'Verificando...' : 'Verificar ID'}
+            {verifying ? 'Buscando nombre...' : 'Verificar ID'}
           </button>
         </div>
+        {verifying && !verifiedNick && (
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Consultando nombre del jugador...
+          </p>
+        )}
         {verifiedNick && (
           <p className="text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-            Nick confirmado: <span className="font-bold">{verifiedNick}</span>
+            {nickLookupMode === 'verified' ? 'Jugador confirmado: ' : 'Referencia de ID: '}
+            <span className="font-bold">{verifiedNick}</span>
           </p>
         )}
         {errorMsg && (
@@ -498,7 +552,7 @@ export function OrdersAndResultView({ initialOrderRef, onGoCatalog, onOrderCompl
                         <td className="py-3 pr-4">{o.product_name}</td>
                         <td className="py-3 pr-4">{o.nick_verificado}</td>
                         <td className="py-3 pr-4 font-mono-num">
-                          {o.origen === 'canje' ? 'Canje' : formatCop(o.monto_cop)}
+                          {formatOrderAmount(o)}
                         </td>
                         <td className={`py-3 pr-4 font-semibold ${meta.tone}`}>{meta.label}</td>
                         <td className="py-3 font-mono-num text-slate-500">
@@ -569,7 +623,7 @@ export function OrdersAndResultView({ initialOrderRef, onGoCatalog, onOrderCompl
                         {o.nick_verificado} · <span className="font-mono-num">{o.player_id}</span>
                       </td>
                       <td className="py-3 pr-4 font-mono-num">
-                        {o.origen === 'canje' ? 'Canje' : formatCop(o.monto_cop)}
+                        {formatOrderAmount(o)}
                       </td>
                       <td className={`py-3 font-semibold ${meta.tone}`}>{meta.label}</td>
                     </tr>

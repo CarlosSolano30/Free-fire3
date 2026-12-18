@@ -36,12 +36,15 @@ import {
   getAutoApproveSettings,
   getCentralOneMaskedKey,
   getDefaultMarginPct,
+  getGoogleProfileByUserId,
   getUsdCopRate,
+  getUserNotificationEmail,
   initDatabase,
   mergeGuestAccountToFirebaseUser,
   recalculateCatalogPrices,
   recordAuditLog,
   saveCentralOneApiKey,
+  upsertGoogleProfile,
 } from './server/db.ts';
 import {
   claimDailyStreak,
@@ -69,14 +72,43 @@ import {
 } from './server/orchestrator.ts';
 import {
   createModoAGatewaySession,
+  createBinancePaySession,
+  createCardCheckoutSession,
   type GatewayProvider,
   generateStaticBrebQr,
+  getBinanceConfig,
+  getBinancePublicStatus,
+  getCardGatewayConfig,
+  getCardGatewayPublicStatus,
+  inspectMercadoPagoTokenFormat,
+  validateAndGetMercadoPagoSeller,
   verifyGatewayWebhook,
+  verifyRemoteCardPayment,
+  verifyStripeWebhookSignature,
 } from './server/payments.ts';
 import {
-  analyzeBrebProofDocument,
-  generateRandomVerificationMessage,
-} from './server/proofAnalyzer.ts';
+  LATAM_COUNTRIES,
+  calculateLocalPriceFromCop,
+  formatLocalMoney,
+  getCountryConfig,
+  getFxRatesSnapshot,
+  refreshFxRatesFromWeb,
+  saveFxRateOverrides,
+} from './server/currencies.ts';
+import {
+  getEmailConfigPublicStatus,
+  isRealDeliverableEmail,
+  notifyOrderCompletedByRef,
+  saveEmailSettings,
+  sendPendingOrderEmailsForUser,
+  sendRawTransactionalEmail,
+} from './server/emailNotifier.ts';
+import { analyzeBinanceProofDocument, analyzeBrebProofDocument } from './server/proofAnalyzer.ts';
+import {
+  lookupFreeFireNickname,
+  lookupGamePlayer,
+  saveCachedPlayerNickname,
+} from './server/playerLookup.ts';
 import {
   claimAccumulatedRechargeReward,
   claimVipMilestone,
@@ -90,6 +122,7 @@ import {
 } from './server/vip.ts';
 
 initDatabase();
+void refreshFxRatesFromWeb(false);
 
 const PORT = Number(process.env.PORT || 3000);
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
@@ -201,8 +234,26 @@ async function bootstrap() {
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(
+    express.json({
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
   app.use('/api', attachFirebaseUser);
+  app.use('/api', (req, _res, next) => {
+    const authReq = req as AuthenticatedRequest;
+    if (authReq.firebaseUser) {
+      upsertGoogleProfile({
+        firebaseUid: authReq.firebaseUser.uid,
+        email: authReq.firebaseUser.email,
+        displayName: authReq.firebaseUser.name,
+      });
+    }
+    next();
+  });
 
   // Healthcheck
   app.get('/api/health', (_req, res) => {
@@ -213,12 +264,13 @@ async function bootstrap() {
     });
   });
 
-  // Registro e inicio de sesión propio por ID de Free Fire + contraseña (+ migración de progreso invitado)
+  // Registro e inicio de sesión por Correo Electrónico (+ ID opcional de Free Fire y migración de progreso)
   app.post('/api/auth/register', async (req, res) => {
     const ip = getClientIp(req);
     if (!checkRateLimit(`acct-reg:${ip}`, 12, 60_000)) {
       return res.status(429).json({ ok: false, error: 'Demasiados intentos. Espera un minuto.' });
     }
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
     const cleanPlayerId = String(req.body?.playerId || req.body?.favoritePlayerId || '')
       .replace(/\D+/g, '')
       .trim();
@@ -226,10 +278,16 @@ async function bootstrap() {
     const rawDisplayName = String(req.body?.displayName || '').trim().slice(0, 80);
     const guestUserId = String(req.body?.guestUserId || '').trim();
 
-    if (!/^\d{5,16}$/.test(cleanPlayerId)) {
+    if (!isRealDeliverableEmail(cleanEmail)) {
       return res.status(400).json({
         ok: false,
-        error: 'Ingresa un ID numérico de Free Fire válido (5 a 16 dígitos).',
+        error: 'Ingresa un correo electrónico válido para recibir tus notificaciones de recarga.',
+      });
+    }
+    if (cleanPlayerId && !/^\d{5,16}$/.test(cleanPlayerId)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Si ingresas ID de Free Fire, debe tener entre 5 y 16 dígitos numéricos.',
       });
     }
     if (password.length < 4 || password.length > 120) {
@@ -239,35 +297,43 @@ async function bootstrap() {
       });
     }
 
-    const exists = db
-      .prepare(`SELECT id FROM user_accounts WHERE player_id = ?`)
-      .get(cleanPlayerId);
-    if (exists) {
+    const existsEmail = db
+      .prepare(`SELECT id FROM user_accounts WHERE LOWER(email) = LOWER(?)`)
+      .get(cleanEmail);
+    if (existsEmail) {
       return res.status(409).json({
         ok: false,
-        error: 'Este ID de Free Fire ya tiene cuenta creada. Inicia sesión con tu ID.',
+        error: 'Este correo ya está registrado. Inicia sesión con tu correo y contraseña.',
       });
     }
 
-    let resolvedNick = '';
-    try {
-      const priorOrder = db
-        .prepare(
-          `SELECT nick_verificado FROM orders
-           WHERE player_id = ? AND nick_verificado != '' AND nick_verificado NOT LIKE 'Jugador #%'
-           ORDER BY updated_at DESC LIMIT 1`
-        )
-        .get(cleanPlayerId) as { nick_verificado: string } | undefined;
-      if (priorOrder?.nick_verificado) {
-        resolvedNick = priorOrder.nick_verificado.trim().slice(0, 64);
+    if (cleanPlayerId) {
+      const existsPid = db
+        .prepare(`SELECT id FROM user_accounts WHERE player_id = ?`)
+        .get(cleanPlayerId);
+      if (existsPid) {
+        return res.status(409).json({
+          ok: false,
+          error: 'Este ID de Free Fire ya está vinculado a otra cuenta. Inicia sesión o deja el ID vacío.',
+        });
       }
-    } catch {
-      resolvedNick = '';
     }
 
-    const displayName = resolvedNick || rawDisplayName || `Jugador ${cleanPlayerId.slice(-4)}`;
+    let resolvedNick = '';
+    if (cleanPlayerId) {
+      try {
+        const ffLookup = await lookupFreeFireNickname(cleanPlayerId);
+        if (ffLookup.found && ffLookup.playerName) {
+          resolvedNick = ffLookup.playerName.trim().slice(0, 64);
+        }
+      } catch {
+        resolvedNick = '';
+      }
+    }
+
+    const emailAlias = cleanEmail.split('@')[0]?.slice(0, 24) || 'Jugador';
+    const displayName = rawDisplayName || resolvedNick || emailAlias;
     const acctId = ulid().toLowerCase();
-    const syntheticEmail = `ff_${cleanPlayerId}@booyahdrop.local`;
     const { hash, salt } = hashPasswordScrypt(password);
     const now = new Date().toISOString();
 
@@ -278,8 +344,8 @@ async function bootstrap() {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       acctId,
-      syntheticEmail,
-      cleanPlayerId,
+      cleanEmail,
+      cleanPlayerId || null,
       displayName,
       hash,
       salt,
@@ -299,7 +365,7 @@ async function bootstrap() {
     }
 
     const token = signToken(
-      { typ: 'customer_account', uid: acctId, email: cleanPlayerId, name: displayName },
+      { typ: 'customer_account', uid: acctId, email: cleanEmail, name: displayName },
       60 * 60 * 24 * 30
     );
 
@@ -309,10 +375,11 @@ async function bootstrap() {
       account: {
         uid: acctId,
         playerId: cleanPlayerId,
-        email: cleanPlayerId,
+        email: cleanEmail,
+        hasRealEmail: true,
         displayName,
         favoritePlayerId: cleanPlayerId,
-        favoriteNick: resolvedNick || displayName,
+        favoriteNick: resolvedNick || (cleanPlayerId ? displayName : ''),
       },
       merge,
     });
@@ -323,25 +390,32 @@ async function bootstrap() {
     if (!checkRateLimit(`acct-login:${ip}`, 15, 60_000)) {
       return res.status(429).json({ ok: false, error: 'Demasiados intentos de inicio de sesión. Espera un minuto.' });
     }
-    const cleanPlayerId = String(req.body?.playerId || '').replace(/\D+/g, '').trim();
-    const fallbackEmail = String(req.body?.email || '').trim().toLowerCase();
+    const rawIdentifier = String(req.body?.email || req.body?.identifier || '').trim();
+    const cleanEmail = rawIdentifier.includes('@') ? rawIdentifier.toLowerCase() : '';
+    const cleanPlayerId = String(
+      req.body?.playerId || (!rawIdentifier.includes('@') ? rawIdentifier : '')
+    )
+      .replace(/\D+/g, '')
+      .trim();
     const password = String(req.body?.password || '');
     const guestUserId = String(req.body?.guestUserId || '').trim();
 
     const row = (
-      cleanPlayerId
+      cleanEmail
+        ? db
+            .prepare(
+              `SELECT id, email, player_id, display_name, password_hash, password_salt, favorite_player_id, favorite_nick
+               FROM user_accounts WHERE LOWER(email) = LOWER(?)`
+            )
+            .get(cleanEmail)
+        : cleanPlayerId
         ? db
             .prepare(
               `SELECT id, email, player_id, display_name, password_hash, password_salt, favorite_player_id, favorite_nick
                FROM user_accounts WHERE player_id = ?`
             )
             .get(cleanPlayerId)
-        : db
-            .prepare(
-              `SELECT id, email, player_id, display_name, password_hash, password_salt, favorite_player_id, favorite_nick
-               FROM user_accounts WHERE email = ?`
-            )
-            .get(fallbackEmail)
+        : undefined
     ) as
       | {
           id: string;
@@ -356,7 +430,7 @@ async function bootstrap() {
       | undefined;
 
     if (!row || !verifyPasswordScrypt(password, row.password_hash, row.password_salt)) {
-      return res.status(401).json({ ok: false, error: 'ID de Free Fire o contraseña incorrectos.' });
+      return res.status(401).json({ ok: false, error: 'Correo o contraseña incorrectos.' });
     }
 
     const targetUserId = `acct_${row.id}`;
@@ -369,8 +443,10 @@ async function bootstrap() {
     }
 
     const pid = row.player_id || row.favorite_player_id || '';
+    const hasRealEmail = isRealDeliverableEmail(row.email);
+    const displayEmail = hasRealEmail ? row.email : '';
     const token = signToken(
-      { typ: 'customer_account', uid: row.id, email: pid || row.email, name: row.display_name },
+      { typ: 'customer_account', uid: row.id, email: displayEmail || pid, name: row.display_name },
       60 * 60 * 24 * 30
     );
 
@@ -380,7 +456,8 @@ async function bootstrap() {
       account: {
         uid: row.id,
         playerId: pid,
-        email: pid || row.email,
+        email: displayEmail,
+        hasRealEmail,
         displayName: row.display_name,
         favoritePlayerId: pid,
         favoriteNick: row.favorite_nick || row.display_name,
@@ -391,6 +468,32 @@ async function bootstrap() {
 
   app.get('/api/auth/me', (req, res) => {
     const authReq = req as AuthenticatedRequest;
+    const resolvedUserId = getOrCreateUserId(req);
+    const wallet = ensureWallet(resolvedUserId);
+    const vipStats = getUserVipStats(resolvedUserId);
+
+    if (authReq.firebaseUser) {
+      const userId = `fb_${authReq.firebaseUser.uid}`;
+      const gp = getGoogleProfileByUserId(userId);
+      const email = gp?.email || authReq.firebaseUser.email || '';
+      const hasRealEmail = isRealDeliverableEmail(email);
+      return res.json({
+        ok: true,
+        provider: 'google',
+        walletBalance: wallet.saldo,
+        vipTierName: vipStats.currentTier.name,
+        completedOrders: vipStats.completedOrders,
+        account: {
+          uid: authReq.firebaseUser.uid,
+          playerId: gp?.favorite_player_id || '',
+          email: hasRealEmail ? email : '',
+          hasRealEmail,
+          displayName: gp?.display_name || authReq.firebaseUser.name || email.split('@')[0] || 'Jugador',
+          favoritePlayerId: gp?.favorite_player_id || '',
+          favoriteNick: gp?.favorite_nick || '',
+        },
+      });
+    }
     if (authReq.accountUser) {
       const row = db
         .prepare(
@@ -410,25 +513,111 @@ async function bootstrap() {
         return res.status(401).json({ ok: false, error: 'Cuenta no encontrada.' });
       }
       const pid = row.player_id || row.favorite_player_id || '';
+      const hasRealEmail = isRealDeliverableEmail(row.email);
       return res.json({
         ok: true,
-        provider: 'player_id',
+        provider: 'email',
+        walletBalance: wallet.saldo,
+        vipTierName: vipStats.currentTier.name,
+        completedOrders: vipStats.completedOrders,
         account: {
           uid: row.id,
           playerId: pid,
-          email: pid || row.email,
+          email: hasRealEmail ? row.email : '',
+          hasRealEmail,
           displayName: row.display_name,
           favoritePlayerId: pid,
           favoriteNick: row.favorite_nick || row.display_name,
         },
       });
     }
-    return res.json({ ok: true, provider: null, account: null });
+    return res.json({
+      ok: true,
+      provider: null,
+      walletBalance: wallet.saldo,
+      vipTierName: vipStats.currentTier.name,
+      completedOrders: vipStats.completedOrders,
+      account: null,
+    });
+  });
+
+  app.post('/api/auth/profile', async (req, res) => {
+    const authReq = req as AuthenticatedRequest;
+    if (!authReq.accountUser) {
+      return res.status(401).json({ ok: false, error: 'Sesión de cuenta requerida.' });
+    }
+    const nextEmailRaw = req.body?.email !== undefined ? String(req.body.email).trim().toLowerCase() : null;
+    const nextNameRaw = req.body?.displayName !== undefined ? String(req.body.displayName).trim().slice(0, 80) : null;
+    const nextPidRaw = req.body?.playerId !== undefined ? String(req.body.playerId).replace(/\D+/g, '').trim() : null;
+
+    if (nextEmailRaw !== null) {
+      if (!isRealDeliverableEmail(nextEmailRaw)) {
+        return res.status(400).json({ ok: false, error: 'Ingresa un correo electrónico válido.' });
+      }
+      const conflict = db
+        .prepare(`SELECT id FROM user_accounts WHERE LOWER(email) = LOWER(?) AND id != ?`)
+        .get(nextEmailRaw, authReq.accountUser.uid);
+      if (conflict) {
+        return res.status(409).json({ ok: false, error: 'Ese correo ya está en uso por otra cuenta.' });
+      }
+    }
+
+    if (nextPidRaw !== null && nextPidRaw !== '' && !/^\d{5,16}$/.test(nextPidRaw)) {
+      return res.status(400).json({ ok: false, error: 'El ID de Free Fire debe tener entre 5 y 16 dígitos.' });
+    }
+
+    const current = db
+      .prepare(`SELECT id, email, player_id, display_name, favorite_player_id, favorite_nick FROM user_accounts WHERE id = ?`)
+      .get(authReq.accountUser.uid) as
+      | {
+          id: string;
+          email: string;
+          player_id: string | null;
+          display_name: string;
+          favorite_player_id: string;
+          favorite_nick: string;
+        }
+      | undefined;
+    if (!current) return res.status(404).json({ ok: false, error: 'Cuenta no encontrada.' });
+
+    const finalEmail = nextEmailRaw || current.email;
+    const finalName = nextNameRaw || current.display_name;
+    let finalFavPid = nextPidRaw !== null ? nextPidRaw : current.favorite_player_id;
+    let finalFavNick = current.favorite_nick;
+
+    if (nextPidRaw && nextPidRaw !== current.favorite_player_id) {
+      try {
+        const ff = await lookupFreeFireNickname(nextPidRaw);
+        if (ff.found && ff.playerName) {
+          finalFavNick = ff.playerName.trim().slice(0, 64);
+        }
+      } catch {
+        // Conservar nick previo
+      }
+    }
+
+    db.prepare(
+      `UPDATE user_accounts SET email = ?, display_name = ?, favorite_player_id = ?, favorite_nick = ?, updated_at = ? WHERE id = ?`
+    ).run(finalEmail, finalName, finalFavPid, finalFavNick, new Date().toISOString(), current.id);
+
+    const hasRealEmail = isRealDeliverableEmail(finalEmail);
+    return res.json({
+      ok: true,
+      account: {
+        uid: current.id,
+        playerId: current.player_id || finalFavPid,
+        email: hasRealEmail ? finalEmail : '',
+        hasRealEmail,
+        displayName: finalName,
+        favoritePlayerId: finalFavPid,
+        favoriteNick: finalFavNick,
+      },
+    });
   });
 
   app.post('/api/auth/favorite-player', (req, res) => {
     const authReq = req as AuthenticatedRequest;
-    if (!authReq.accountUser) {
+    if (!authReq.firebaseUser && !authReq.accountUser) {
       return res.status(401).json({ ok: false, error: 'Sesión de cuenta requerida.' });
     }
     const cleanId = String(req.body?.playerId || '').replace(/\D+/g, '').trim();
@@ -436,10 +625,40 @@ async function bootstrap() {
     if (!/^\d{5,16}$/.test(cleanId) || !cleanNick) {
       return res.status(400).json({ ok: false, error: 'ID y nick requeridos.' });
     }
+    if (authReq.firebaseUser) {
+      upsertGoogleProfile({
+        firebaseUid: authReq.firebaseUser.uid,
+        email: authReq.firebaseUser.email,
+        displayName: authReq.firebaseUser.name,
+        favoritePlayerId: cleanId,
+        favoriteNick: cleanNick,
+      });
+      return res.json({ ok: true });
+    }
     db.prepare(
       `UPDATE user_accounts SET favorite_player_id = ?, favorite_nick = ?, updated_at = ? WHERE id = ?`
-    ).run(cleanId, cleanNick, new Date().toISOString(), authReq.accountUser.uid);
+    ).run(cleanId, cleanNick, new Date().toISOString(), authReq.accountUser!.uid);
     return res.json({ ok: true });
+  });
+
+  // Países y monedas LATAM + métodos de pago disponibles
+  app.get('/api/currencies', (_req, res) => {
+    const fx = getFxRatesSnapshot();
+    const binance = getBinancePublicStatus();
+    const card = getCardGatewayPublicStatus();
+    res.json({
+      countries: LATAM_COUNTRIES.map((c) => ({
+        ...c,
+        fxRate: fx.rates[c.currency] || c.defaultRatePerUsd,
+      })),
+      rates: fx.rates,
+      updatedAt: fx.updatedAt,
+      paymentMethods: {
+        breb: true,
+        binance,
+        card,
+      },
+    });
   });
 
   // Unificación segura de progreso de invitado local -> cuenta verificada (Google o Correo)
@@ -472,6 +691,7 @@ async function bootstrap() {
         mergedOrders: result.mergedOrders,
       });
     }
+    void sendPendingOrderEmailsForUser(targetUserId);
     return res.json(result);
   });
 
@@ -662,7 +882,7 @@ async function bootstrap() {
     }
 
     const baseSelectSql = `
-      SELECT p.id, p.nombre, p.diamantes, p.region, p.precio_venta_cop, p.activo, p.redemption_coins, p.image_key,
+      SELECT p.id, p.nombre, p.diamantes, p.region, p.costo_proveedor_usdt, p.precio_venta_cop, p.activo, p.redemption_coins, p.image_key,
              p.provider_name, p.product_type, p.requires_target, p.brand, p.target_fields, p.updated_at,
              COALESCE(pop.sales_count, 0) AS sales_count,
              CASE WHEN COALESCE(p.product_type, 'game_topup') = 'gift_card' THEN (${giftCardCategorySql}) ELSE NULL END AS card_category
@@ -688,6 +908,7 @@ async function bootstrap() {
       nombre: string;
       diamantes: number;
       region: string;
+      costo_proveedor_usdt: number;
       precio_venta_cop: number;
       activo: number;
       redemption_coins: number | null;
@@ -702,6 +923,16 @@ async function bootstrap() {
       updated_at: string;
     }>;
 
+    const reqCountry = typeof req.query.country === 'string' ? req.query.country.trim() : '';
+    const reqCurrency = typeof req.query.currency === 'string' ? req.query.currency.trim() : '';
+    const activeCountry = getCountryConfig(reqCountry, reqCurrency);
+    const fxSnapshot = getFxRatesSnapshot();
+    const usdCopRate = getUsdCopRate();
+    const activeFxRate =
+      activeCountry.currency === 'USD'
+        ? 1
+        : fxSnapshot.rates[activeCountry.currency] || activeCountry.defaultRatePerUsd;
+
     const products = rows.map((row) => {
       let parsedFields: string[] = [];
       if (row.target_fields) {
@@ -714,8 +945,19 @@ async function bootstrap() {
           parsedFields = [];
         }
       }
+      const localized = calculateLocalPriceFromCop({
+        precioVentaCop: row.precio_venta_cop,
+        costoUsdt: row.costo_proveedor_usdt,
+        usdCopRate,
+        country: activeCountry,
+        fxRate: activeFxRate,
+      });
+      const { costo_proveedor_usdt: _omitCost, ...publicRow } = row;
       return {
-        ...row,
+        ...publicRow,
+        precio_local: localized.precioLocal,
+        precio_usdt: localized.precioUsdt,
+        currency: localized.currency,
         target_fields: parsedFields,
       };
     });
@@ -827,7 +1069,16 @@ async function bootstrap() {
       config: {
         paymentGateway: 'breb',
         brebKey: brebSetting?.value || '@CSO881',
-        currency: 'COP',
+        currency: activeCountry.currency,
+        countryCode: activeCountry.code,
+        countryName: activeCountry.name,
+        fxRate: activeFxRate,
+        supportsBreb: activeCountry.supportsBreb,
+        paymentMethods: {
+          breb: activeCountry.supportsBreb,
+          binance: getBinancePublicStatus(),
+          card: getCardGatewayPublicStatus(),
+        },
         autoDeliveryEnabled: autoCfg.enabled,
         testMode: process.env.CENTRALONE_TEST_MODE === 'true',
       },
@@ -979,67 +1230,93 @@ async function bootstrap() {
     return res.status(result.status).json(result);
   });
 
-  // 2. Validación de ID de jugador Free Fire para entrega directa vía Central One Global
-  app.post('/api/players/validate', (req, res) => {
+  // 2. Validación y búsqueda de nombre real de jugador (Free Fire, Roblox, Mobile Legends y caché local)
+  app.post('/api/players/validate', async (req, res) => {
     const ip = getClientIp(req);
-    if (!checkRateLimit(`validate:${ip}`, 30, 60_000)) {
+    if (!checkRateLimit(`validate:${ip}`, 45, 60_000)) {
       return res.status(429).json({
         ok: false,
         error: 'Demasiadas consultas de ID. Espera un minuto antes de intentar de nuevo.',
       });
     }
 
-    const playerId = String(req.body?.playerId || '').replace(/\D+/g, '').trim();
-    if (!/^\d{5,16}$/.test(playerId)) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Ingresa un ID de jugador Free Fire válido (solo números, entre 5 y 16 dígitos).',
+    const brand = String(req.body?.brand || 'Free Fire').trim() || 'Free Fire';
+    const isFreeFire = brand.toLowerCase() === 'free fire';
+    const rawTargetPayload =
+      req.body?.targetPayload && typeof req.body.targetPayload === 'object'
+        ? (req.body.targetPayload as Record<string, unknown>)
+        : {};
+    const rawPlayerId = String(
+      req.body?.playerId ||
+        rawTargetPayload.player_id ||
+        rawTargetPayload.user_id ||
+        rawTargetPayload.game_user_id ||
+        rawTargetPayload.uid ||
+        ''
+    ).trim();
+    const rawZoneId = String(
+      req.body?.zoneId ||
+        rawTargetPayload.zone_id ||
+        rawTargetPayload.server_id ||
+        rawTargetPayload.game_zone_id ||
+        rawTargetPayload.server ||
+        ''
+    ).trim();
+
+    if (isFreeFire) {
+      const playerId = rawPlayerId.replace(/\D+/g, '').trim();
+      if (!/^\d{5,16}$/.test(playerId)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Ingresa un ID de jugador Free Fire válido (solo números, entre 5 y 16 dígitos).',
+        });
+      }
+
+      const result = await lookupFreeFireNickname(playerId);
+      return res.json({
+        ok: true,
+        valid: result.valid,
+        found: result.found,
+        playerId: result.playerId,
+        playerName: result.playerName,
+        nickLookupMode: result.nickLookupMode,
+        region: result.region,
+        source: result.source,
+        lookupMessage: result.lookupMessage,
+        provider: 'centralone',
       });
     }
 
-    let knownNick: string | null = null;
-    try {
-      const acctRow = db
-        .prepare(
-          `SELECT favorite_nick, display_name FROM user_accounts
-           WHERE (player_id = ? OR favorite_player_id = ?) LIMIT 1`
-        )
-        .get(playerId, playerId) as { favorite_nick: string; display_name: string } | undefined;
-      if (acctRow?.favorite_nick && !acctRow.favorite_nick.startsWith('Jugador ')) {
-        knownNick = acctRow.favorite_nick;
-      } else if (acctRow?.display_name && !acctRow.display_name.startsWith('Jugador ')) {
-        knownNick = acctRow.display_name;
-      }
-
-      if (!knownNick) {
-        const orderRow = db
-          .prepare(
-            `SELECT nick_verificado FROM orders
-             WHERE player_id = ? AND nick_verificado != '' AND nick_verificado NOT LIKE 'Jugador #%'
-             ORDER BY updated_at DESC LIMIT 1`
-          )
-          .get(playerId) as { nick_verificado: string } | undefined;
-        if (orderRow?.nick_verificado) {
-          knownNick = orderRow.nick_verificado;
-        }
-      }
-    } catch {
-      knownNick = null;
+    const minIdLength = brand.toLowerCase().includes('roblox') ? 1 : 2;
+    if (!rawPlayerId || rawPlayerId.length < minIdLength) {
+      return res.status(400).json({
+        ok: false,
+        error: `Ingresa un ID válido de ${brand} para consultar el jugador.`,
+      });
     }
 
+    const result = await lookupGamePlayer({
+      brand,
+      playerId: rawPlayerId,
+      zoneId: rawZoneId,
+    });
     return res.json({
       ok: true,
-      valid: true,
-      playerId,
-      playerName: knownNick || `Jugador #${playerId.slice(-4)}`,
-      nickLookupMode: knownNick ? 'verified' : 'manual',
-      region: 'LATAM',
+      valid: result.valid,
+      found: result.found,
+      playerId: result.playerId,
+      playerName: result.playerName,
+      nickLookupMode: result.nickLookupMode,
+      region: result.region,
+      source: result.source,
+      lookupMessage: result.lookupMessage,
       provider: 'centralone',
     });
   });
 
-  // 3. Creación de orden de compra (exclusivamente por Bre-B)
+  // 3. Creación de orden de compra multi-país (Bre-B Colombia, Binance Pay / USDT, Tarjeta Crédito/Débito)
   app.post('/api/orders', async (req, res) => {
+    const authReq = req as AuthenticatedRequest;
     const ip = getClientIp(req);
     const userId = getOrCreateUserId(req);
     const {
@@ -1049,11 +1326,14 @@ async function bootstrap() {
       targetPayload,
       metodoPago,
       applyDiscount,
+      currency,
+      countryCode,
+      customerEmail,
     } = req.body || {};
 
-    const method = String(metodoPago || 'breb_manual');
-    if (method !== 'breb_manual') {
-      return res.status(400).json({ error: 'Solo está habilitado el método de pago por Bre-B.' });
+    const method = String(metodoPago || 'breb_manual').trim();
+    if (!['breb_manual', 'binance_pay', 'card_checkout'].includes(method)) {
+      return res.status(400).json({ error: 'Método de pago no válido. Usa Bre-B, Binance o Tarjeta.' });
     }
     if (!productId) {
       return res.status(400).json({ error: 'Selecciona un paquete o tarjeta de regalo válida.' });
@@ -1128,10 +1408,23 @@ async function bootstrap() {
       cleanPlayerId = normalizedTarget || 'GIFTCARD';
     }
 
-    const email: string | null = null;
+    // Correo de notificación: tomar el proporcionado en checkout o el de la cuenta autenticada (Google o Correo)
+    let resolvedEmail: string | null = null;
+    const rawEmailInput = String(customerEmail || '').trim().toLowerCase();
+    if (rawEmailInput) {
+      if (!isRealDeliverableEmail(rawEmailInput)) {
+        return res.status(400).json({ error: 'Ingresa un correo electrónico válido para notificarte la entrega.' });
+      }
+      resolvedEmail = rawEmailInput;
+    } else if (authReq.firebaseUser?.email && isRealDeliverableEmail(authReq.firebaseUser.email)) {
+      resolvedEmail = authReq.firebaseUser.email.trim().toLowerCase();
+    } else {
+      resolvedEmail = getUserNotificationEmail(userId);
+    }
+
     const whatsapp: string | null = null;
 
-    // Regla antifraude: máximo 3 pedidos por hora por IP (y por player_id si requiere ID)
+    // Regla antifraude: máximo 5 pedidos por hora por IP / player_id
     const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
     const byPlayer = requiresTarget
       ? (
@@ -1172,23 +1465,107 @@ async function bootstrap() {
     }
     const discountPct = Math.min(12, vipDiscountPct + rouletteDiscountPct);
 
+    // País y moneda seleccionados (si es Bre-B, siempre es Colombia COP)
+    const country =
+      method === 'breb_manual'
+        ? getCountryConfig('CO', 'COP')
+        : getCountryConfig(countryCode ? String(countryCode) : null, currency ? String(currency) : null);
+
+    const usdCopRate = getUsdCopRate();
+    const fxSnapshot = getFxRatesSnapshot();
+    const activeFxRate =
+      country.currency === 'USD' ? 1 : fxSnapshot.rates[country.currency] || country.defaultRatePerUsd;
+
+    const localizedBase = calculateLocalPriceFromCop({
+      precioVentaCop: product.precio_venta_cop,
+      costoUsdt: product.costo_proveedor_usdt,
+      usdCopRate,
+      country,
+      fxRate: activeFxRate,
+    });
+
     const finalMontoCop =
       discountPct > 0
         ? Math.max(1000, Math.round((product.precio_venta_cop * (1 - discountPct / 100)) / 100) * 100)
         : product.precio_venta_cop;
 
+    const finalMontoLocal =
+      country.currency === 'COP'
+        ? finalMontoCop
+        : discountPct > 0
+        ? Math.max(
+            country.roundingStep,
+            Number((Math.ceil((localizedBase.precioLocal * (1 - discountPct / 100)) / country.roundingStep) * country.roundingStep).toFixed(country.decimals))
+          )
+        : localizedBase.precioLocal;
+
+    const rawUsdtAfterDisc =
+      discountPct > 0 ? localizedBase.precioUsdt * (1 - discountPct / 100) : localizedBase.precioUsdt;
+    const minSafeUsdt = product.costo_proveedor_usdt > 0 ? product.costo_proveedor_usdt * 1.12 : 0.1;
+    const finalMontoUsdt = Number(Math.max(0.1, minSafeUsdt, rawUsdtAfterDisc).toFixed(2));
+
     const orderId = ulid();
     const orderRef = `BD-${ulid()}`;
-    const verificationMessage = generateRandomVerificationMessage();
     const now = new Date().toISOString();
-    const initialState = method === 'breb_manual' ? 'pending_verification' : 'pending_payment';
+    const initialState = method === 'card_checkout' ? 'pending_payment' : 'pending_verification';
+    const baseUrl = `${req.protocol}://${req.get('host')}`;
+
+    let paymentId: string | null = null;
+    let externalCheckoutUrl: string | null = null;
+    let binancePayload: Record<string, unknown> | undefined;
+    let cardPayload: Record<string, unknown> | undefined;
+
+    if (method === 'binance_pay') {
+      const binanceRes = await createBinancePaySession({
+        orderRef,
+        amountUsdt: finalMontoUsdt,
+        productName: product.nombre,
+        baseUrl,
+      });
+      if (!binanceRes.configured) {
+        return res.status(400).json({
+          error:
+            'Binance aún no está configurado en la tienda. El administrador debe ingresar el Binance Pay ID o wallet USDT TRC20/BEP20 en el panel Admin.',
+        });
+      }
+      paymentId = binanceRes.prepayId;
+      externalCheckoutUrl = binanceRes.checkoutUrl;
+      binancePayload = {
+        ...binanceRes,
+        expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString(),
+      };
+    } else if (method === 'card_checkout') {
+      const cardRes = await createCardCheckoutSession({
+        orderRef,
+        productName: product.nombre,
+        currency: country.currency,
+        amountLocal: finalMontoLocal,
+        amountUsd: finalMontoUsdt,
+        amountCop: finalMontoCop,
+        customerEmail: resolvedEmail,
+        baseUrl,
+      });
+      if (!cardRes.configured || !cardRes.checkoutUrl) {
+        return res.status(400).json({
+          error: cardRes.message || 'Pasarela de tarjetas no configurada aún en el panel Admin.',
+        });
+      }
+      paymentId = cardRes.sessionId;
+      externalCheckoutUrl = cardRes.checkoutUrl;
+      cardPayload = {
+        ...cardRes,
+        expiresAt: new Date(Date.now() + 25 * 60 * 1000).toISOString(),
+      };
+    }
 
     db.prepare(
       `INSERT INTO orders (
         id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop,
-        metodo_pago, origen, estado, customer_email, customer_whatsapp, client_ip,
+        currency, monto_local, monto_usdt, fx_rate, country_code,
+        metodo_pago, origen, estado, payment_id, external_checkout_url,
+        customer_email, customer_whatsapp, client_ip,
         target_payload, verification_message, discount_pct, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
     ).run(
       orderId,
       orderRef,
@@ -1197,13 +1574,19 @@ async function bootstrap() {
       cleanNick,
       product.id,
       finalMontoCop,
+      country.currency,
+      finalMontoLocal,
+      finalMontoUsdt,
+      activeFxRate,
+      country.code,
       method,
       initialState,
-      email,
+      paymentId,
+      externalCheckoutUrl,
+      resolvedEmail,
       whatsapp,
       ip,
       serializedTargetPayload,
-      verificationMessage,
       discountPct,
       now,
       now
@@ -1213,29 +1596,66 @@ async function bootstrap() {
       db.prepare(`UPDATE user_discounts SET used = 1 WHERE id = ?`).run(discountRowId);
     }
 
+    if (requiresTarget && cleanPlayerId && cleanNick) {
+      saveCachedPlayerNickname(product.brand || 'Free Fire', cleanPlayerId, cleanNick, 'order');
+    }
+
     const createdOrder = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId) as unknown as OrderRow;
+
+    if (method === 'binance_pay') {
+      createAdminNotification({
+        tipo: 'new_order',
+        titulo: `Nuevo pedido Binance (${finalMontoUsdt.toFixed(2)} USDT)`,
+        mensaje: `${cleanNick} (${cleanPlayerId}) solicitó ${product.nombre} desde ${country.name}.`,
+        orderRef,
+        montoCop: finalMontoCop,
+      });
+      return res.status(201).json({
+        order: createdOrder,
+        product: { id: product.id, nombre: product.nombre, diamantes: product.diamantes, region: product.region },
+        mode: 'BINANCE',
+        binance: binancePayload,
+      });
+    }
+
+    if (method === 'card_checkout') {
+      createAdminNotification({
+        tipo: 'new_order',
+        titulo: `Pago con Tarjeta (${formatLocalMoney(finalMontoLocal, country.currency)})`,
+        mensaje: `${cleanNick} (${cleanPlayerId}) inició checkout con tarjeta vía ${String(cardPayload?.provider || 'gateway')} (${country.name}).`,
+        orderRef,
+        montoCop: finalMontoCop,
+      });
+      return res.status(201).json({
+        order: createdOrder,
+        product: { id: product.id, nombre: product.nombre, diamantes: product.diamantes, region: product.region },
+        mode: 'CARD',
+        card: cardPayload,
+      });
+    }
+
+    const brebKeyRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
+      | { value: string }
+      | undefined;
+    const activeBrebKey = brebKeyRow?.value || '@CSO881';
 
     createAdminNotification({
       tipo: 'new_order',
       titulo: `Nuevo pedido Bre-B (${formatCopSimple(finalMontoCop)})`,
-      mensaje: `${cleanNick} (${cleanPlayerId}) solicitó ${product.nombre} · Mensaje clave: ${verificationMessage}.`,
+      mensaje: `${cleanNick} (${cleanPlayerId}) solicitó ${product.nombre} · Pago esperado a llave ${activeBrebKey}.`,
       orderRef,
       montoCop: finalMontoCop,
     });
 
     const qrDataUrl = await generateStaticBrebQr(finalMontoCop, orderRef);
-    const brebKeyRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
-      | { value: string }
-      | undefined;
     return res.status(201).json({
       order: createdOrder,
       product: { id: product.id, nombre: product.nombre, diamantes: product.diamantes, region: product.region },
       mode: 'B',
       breb: {
-        key: brebKeyRow?.value || '@CSO881',
+        key: activeBrebKey,
         qrDataUrl,
         amountCop: finalMontoCop,
-        verificationMessage,
         expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
       },
     });
@@ -1249,7 +1669,8 @@ async function bootstrap() {
     }
     const rows = db
       .prepare(
-        `SELECT o.order_ref, o.player_id, o.nick_verificado, o.product_id, o.monto_cop, o.metodo_pago,
+        `SELECT o.order_ref, o.player_id, o.nick_verificado, o.product_id, o.monto_cop,
+                o.currency, o.monto_local, o.monto_usdt, o.country_code, o.metodo_pago,
                 o.origen, o.estado, o.provider_order_id, o.discount_pct, o.created_at, o.updated_at,
                 p.nombre as product_name, p.diamantes, p.region
          FROM orders o
@@ -1267,9 +1688,11 @@ async function bootstrap() {
     const userId = getOrCreateUserId(req);
     const rows = db
       .prepare(
-        `SELECT o.order_ref, o.player_id, o.nick_verificado, o.monto_cop, o.metodo_pago, o.origen, o.estado,
-                o.provider_order_id, o.delivered_codes, o.verification_message, o.proof_analysis, o.created_at, o.updated_at,
-                p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand
+        `SELECT o.order_ref, o.player_id, o.nick_verificado, o.monto_cop, o.currency, o.monto_local, o.monto_usdt, o.country_code,
+                o.metodo_pago, o.origen, o.estado, o.customer_email, o.provider_order_id, o.delivered_codes, o.verification_message, o.proof_analysis,
+                o.external_checkout_url, o.created_at, o.updated_at,
+                p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand,
+                (SELECT status FROM email_notifications en WHERE en.order_ref = o.order_ref ORDER BY en.created_at DESC LIMIT 1) as email_status
          FROM orders o
          JOIN products p ON p.id = o.product_id
          WHERE o.user_id = ?
@@ -1305,10 +1728,11 @@ async function bootstrap() {
   app.get('/api/orders/:orderRef', async (req, res) => {
     const order = db
       .prepare(
-        `SELECT o.order_ref, o.player_id, o.nick_verificado, o.product_id, o.monto_cop, o.metodo_pago,
-                o.origen, o.estado, o.payment_id, o.comprobante_url, o.fallback_doc_or_phone,
-                o.provider_order_id, o.delivered_codes, o.verification_message, o.proof_analysis, o.discount_pct, o.created_at, o.updated_at,
-                p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand, p.requires_target
+        `SELECT o.order_ref, o.player_id, o.nick_verificado, o.product_id, o.monto_cop, o.currency, o.monto_local, o.monto_usdt, o.fx_rate, o.country_code,
+                o.metodo_pago, o.origen, o.estado, o.payment_id, o.external_checkout_url, o.comprobante_url, o.fallback_doc_or_phone,
+                o.customer_email, o.provider_order_id, o.delivered_codes, o.verification_message, o.proof_analysis, o.discount_pct, o.created_at, o.updated_at,
+                p.nombre as product_name, p.diamantes, p.region, p.product_type, p.brand, p.requires_target,
+                (SELECT status FROM email_notifications en WHERE en.order_ref = o.order_ref ORDER BY en.created_at DESC LIMIT 1) as email_status
          FROM orders o
          JOIN products p ON p.id = o.product_id
          WHERE o.order_ref = ?`
@@ -1321,6 +1745,7 @@ async function bootstrap() {
           product_type?: string;
           brand?: string;
           requires_target?: number;
+          email_status?: string | null;
         })
       | undefined;
 
@@ -1353,14 +1778,32 @@ async function bootstrap() {
         | undefined;
       extra = {
         brebKey: brebKeyRow?.value || '@CSO881',
-        verificationMessage: order.verification_message || null,
         qrDataUrl: await generateStaticBrebQr(order.monto_cop, order.order_ref),
+      };
+    } else if (order.metodo_pago === 'binance_pay' && order.estado === 'pending_verification') {
+      const baseUrl = `${req.protocol}://${req.get('host')}`;
+      const binance = await createBinancePaySession({
+        orderRef: order.order_ref,
+        amountUsdt: Number(order.monto_usdt || 0) || Number((order.monto_cop / getUsdCopRate()).toFixed(2)),
+        productName: order.product_name,
+        baseUrl,
+      });
+      extra = { binance };
+    } else if (order.metodo_pago === 'card_checkout' && order.estado === 'pending_payment') {
+      extra = {
+        card: {
+          checkoutUrl: order.external_checkout_url,
+          sessionId: order.payment_id,
+          currencyCharged: order.currency || 'COP',
+          amountCharged: order.monto_local || order.monto_cop,
+        },
       };
     }
 
     res.json({
       order: {
         ...order,
+        customer_email: order.customer_email || null,
         delivered_codes: parsedCodes,
         proof_analysis: parsedAnalysis,
       },
@@ -1429,17 +1872,101 @@ async function bootstrap() {
       });
 
       const autoCfg = getAutoApproveSettings();
+      const isBinance = order.metodo_pago === 'binance_pay';
+
+      if (isBinance) {
+        const binanceCfg = getBinanceConfig();
+        const expectedAmountUsdt =
+          Number(order.monto_usdt || 0) || Number((order.monto_cop / getUsdCopRate()).toFixed(2));
+        const expectedTargets = [
+          binanceCfg.payId,
+          binanceCfg.usdtTrc20,
+          binanceCfg.usdtBep20,
+          binanceCfg.accountName,
+        ].filter(Boolean);
+
+        const analysis = await analyzeBinanceProofDocument({
+          filePath: req.file.path,
+          mimeType: req.file.mimetype,
+          expectedAmountUsdt,
+          expectedTargets,
+        });
+
+        db.prepare(`UPDATE orders SET proof_analysis = ?, updated_at = ? WHERE id = ?`).run(
+          JSON.stringify(analysis),
+          new Date().toISOString(),
+          order.id
+        );
+
+        recordAuditLog(order.user_id, 'proof_analyzed_binance', 'orders', {
+          orderRef,
+          expectedAmountUsdt,
+          matched: analysis.matched,
+          amountMatched: analysis.amountMatched,
+          destinationMatched: analysis.destinationMatched,
+          detectedAmountUsdt: analysis.detectedAmountUsdt,
+          detectedTxId: analysis.detectedTxId,
+          confidence: analysis.confidence,
+        });
+
+        if (autoCfg.enabled && order.monto_cop <= autoCfg.maxCop && analysis.matched) {
+          db.prepare(`UPDATE orders SET estado = 'paid', updated_at = ? WHERE id = ?`).run(
+            new Date().toISOString(),
+            order.id
+          );
+          const delivery = await deliverOrderToProvider(orderRef, 'auto-binance-verified');
+          createAdminNotification({
+            tipo: delivery.ok ? 'auto_delivered' : 'proof_uploaded',
+            titulo: delivery.ok
+              ? `Auto-entrega Binance (${expectedAmountUsdt.toFixed(2)} USDT)`
+              : `Pago Binance validado · entrega pendiente (${orderRef})`,
+            mensaje: delivery.ok
+              ? `${order.nick_verificado} (${order.player_id}) pagó ${expectedAmountUsdt.toFixed(2)} USDT en Binance y recibió su pedido automáticamente.`
+              : `${order.nick_verificado} validó ${expectedAmountUsdt.toFixed(2)} USDT en ${orderRef}: ${delivery.error || 'revisar despacho'}.`,
+            orderRef,
+            montoCop: order.monto_cop,
+          });
+          return res.json({
+            ok: true,
+            autoApproved: true,
+            analysis,
+            estado: delivery.estado,
+            providerOrderId: delivery.providerOrderId ?? null,
+            deliveredCodes: delivery.deliveredCodes ?? null,
+            emailStatus: delivery.emailStatus ?? null,
+            notifiedEmail: delivery.notifiedEmail ?? null,
+            message: delivery.ok
+              ? `¡Pago Binance verificado automáticamente! (${expectedAmountUsdt.toFixed(2)} USDT).`
+              : delivery.error || 'Pago verificado automáticamente; despacho en revisión técnica.',
+          });
+        }
+
+        createAdminNotification({
+          tipo: 'proof_uploaded',
+          titulo: `Comprobante Binance para revisar (${orderRef})`,
+          mensaje: `${order.nick_verificado} (${order.player_id}) · Esperado: ${expectedAmountUsdt.toFixed(2)} USDT. Análisis: ${analysis.reason}`,
+          orderRef,
+          montoCop: order.monto_cop,
+        });
+
+        return res.json({
+          ok: true,
+          autoApproved: false,
+          analysis,
+          estado: 'pending_verification',
+          message: analysis.reason,
+        });
+      }
+
       const brebKeyRow = db.prepare(`SELECT value FROM app_settings WHERE key = 'breb_key'`).get() as
         | { value: string }
         | undefined;
       const expectedBrebKey = brebKeyRow?.value || '@CSO881';
-      const expectedMessage = order.verification_message || order.order_ref;
 
       const analysis = await analyzeBrebProofDocument({
         filePath: req.file.path,
         mimeType: req.file.mimetype,
         expectedAmountCop: order.monto_cop,
-        expectedMessage,
         expectedBrebKey,
       });
 
@@ -1451,13 +1978,13 @@ async function bootstrap() {
 
       recordAuditLog(order.user_id, 'proof_analyzed', 'orders', {
         orderRef,
-        expectedMessage,
+        expectedBrebKey,
         expectedAmountCop: order.monto_cop,
         matched: analysis.matched,
         amountMatched: analysis.amountMatched,
-        messageMatched: analysis.messageMatched,
+        destinationMatched: analysis.destinationMatched,
         detectedAmountCop: analysis.detectedAmountCop,
-        detectedMessage: analysis.detectedMessage,
+        detectedDestination: analysis.detectedDestination,
         confidence: analysis.confidence,
         reason: analysis.reason,
       });
@@ -1470,7 +1997,7 @@ async function bootstrap() {
         recordAuditLog(order.user_id, 'auto_approve_breb_proof', 'orders', {
           orderRef,
           montoCop: order.monto_cop,
-          verificationMessage: expectedMessage,
+          expectedBrebKey,
           maxAutoCop: autoCfg.maxCop,
         });
 
@@ -1481,8 +2008,8 @@ async function bootstrap() {
             ? `Auto-entrega aprobada por análisis (${formatCopSimple(order.monto_cop)})`
             : `Pago validado · entrega requiere revisión (${orderRef})`,
           mensaje: delivery.ok
-            ? `${order.nick_verificado} (${order.player_id}) envió comprobante con mensaje ${expectedMessage} coincidente y recibió su pedido automáticamente.`
-            : `${order.nick_verificado} validó ${expectedMessage} en ${orderRef}: ${delivery.error || 'revisar despacho'}.`,
+            ? `${order.nick_verificado} (${order.player_id}) envió comprobante válido a ${expectedBrebKey} por ${formatCopSimple(order.monto_cop)} y recibió su pedido automáticamente.`
+            : `${order.nick_verificado} validó ${expectedBrebKey} y ${formatCopSimple(order.monto_cop)} en ${orderRef}: ${delivery.error || 'revisar despacho'}.`,
           orderRef,
           montoCop: order.monto_cop,
         });
@@ -1494,8 +2021,10 @@ async function bootstrap() {
           estado: delivery.estado,
           providerOrderId: delivery.providerOrderId ?? null,
           deliveredCodes: delivery.deliveredCodes ?? null,
+          emailStatus: delivery.emailStatus ?? null,
+          notifiedEmail: delivery.notifiedEmail ?? null,
           message: delivery.ok
-            ? `¡Pago verificado automáticamente! Coinciden el monto (${formatCopSimple(order.monto_cop)}) y tu mensaje (${expectedMessage}).`
+            ? `¡Pago verificado automáticamente! Coinciden la llave Bre-B (${expectedBrebKey}) y el precio (${formatCopSimple(order.monto_cop)}).`
             : delivery.error || 'Pago verificado automáticamente; despacho en revisión técnica.',
         });
       }
@@ -1503,7 +2032,7 @@ async function bootstrap() {
       createAdminNotification({
         tipo: 'proof_uploaded',
         titulo: `Comprobante Bre-B para revisar (${orderRef})`,
-        mensaje: `${order.nick_verificado} (${order.player_id}) · Esperado: ${formatCopSimple(order.monto_cop)} / ${expectedMessage}. Análisis: ${analysis.reason}`,
+        mensaje: `${order.nick_verificado} (${order.player_id}) · Esperado: ${expectedBrebKey} / ${formatCopSimple(order.monto_cop)}. Análisis: ${analysis.reason}`,
         orderRef,
         montoCop: order.monto_cop,
       });
@@ -1516,6 +2045,218 @@ async function bootstrap() {
         message: analysis.reason,
       });
     });
+  });
+
+  // Confirmación verificada al regresar de pasarela de Tarjeta (Stripe / Wompi / Mercado Pago)
+  app.post('/api/orders/:orderRef/card/confirm', async (req, res) => {
+    const orderRef = String(req.params.orderRef || '').trim();
+    const order = db.prepare(`SELECT * FROM orders WHERE order_ref = ?`).get(orderRef) as
+      | OrderRow
+      | undefined;
+    if (!order) {
+      return res.status(404).json({ ok: false, error: 'Orden no encontrada.' });
+    }
+    if (order.estado === 'completed' || order.estado === 'delivering' || order.provider_order_id) {
+      return res.json({
+        ok: true,
+        paid: true,
+        alreadyDelivered: true,
+        estado: order.estado,
+        providerOrderId: order.provider_order_id,
+      });
+    }
+
+    const providerRaw = String(req.body?.provider || '').toLowerCase();
+    const txOrSessionId = String(
+      req.body?.sessionId || req.body?.transactionId || req.body?.paymentId || order.payment_id || ''
+    ).trim();
+
+    let provider: 'stripe' | 'wompi' | 'mercadopago' = 'stripe';
+    if (providerRaw === 'wompi' || txOrSessionId.startsWith('WOMPI')) provider = 'wompi';
+    else if (providerRaw === 'mercadopago' || txOrSessionId.startsWith('MP-')) provider = 'mercadopago';
+    else if (providerRaw === 'stripe' || txOrSessionId.startsWith('cs_')) provider = 'stripe';
+
+    if (!txOrSessionId) {
+      return res.status(400).json({ ok: false, error: 'Falta identificador de transacción para verificar el pago.' });
+    }
+
+    const verified = await verifyRemoteCardPayment({
+      provider,
+      sessionOrTxId: txOrSessionId,
+      expectedOrderRef: order.order_ref,
+      expectedCurrency: order.currency || 'COP',
+      expectedAmountLocal: Number(order.monto_local || order.monto_cop),
+      expectedAmountCop: order.monto_cop,
+    });
+
+    if (!verified.paid) {
+      return res.status(400).json({
+        ok: false,
+        paid: false,
+        estado: order.estado,
+        error: verified.reason || 'El pago con tarjeta aún no figura aprobado.',
+      });
+    }
+
+    db.prepare(`UPDATE orders SET estado = 'paid', payment_id = ?, updated_at = ? WHERE id = ?`).run(
+      verified.paymentId || txOrSessionId,
+      new Date().toISOString(),
+      order.id
+    );
+
+    const delivery = await deliverOrderToProvider(order.order_ref, `card:${provider}`);
+    createAdminNotification({
+      tipo: delivery.ok ? 'auto_delivered' : 'new_order',
+      titulo: delivery.ok
+        ? `Tarjeta aprobada y entregada (${formatLocalMoney(Number(order.monto_local || order.monto_cop), order.currency || 'COP')})`
+        : `Tarjeta aprobada · revisión (${order.order_ref})`,
+      mensaje: `${order.nick_verificado} (${order.player_id}) pagó con tarjeta vía ${provider}.`,
+      orderRef: order.order_ref,
+      montoCop: order.monto_cop,
+    });
+
+    return res.json({
+      ok: delivery.ok,
+      paid: true,
+      estado: delivery.estado,
+      providerOrderId: delivery.providerOrderId ?? null,
+      deliveredCodes: delivery.deliveredCodes ?? null,
+      emailStatus: delivery.emailStatus ?? null,
+      notifiedEmail: delivery.notifiedEmail ?? null,
+      message: delivery.ok
+        ? '¡Pago con tarjeta verificado y pedido entregado!'
+        : delivery.error || 'Pago verificado; entrega en proceso.',
+    });
+  });
+
+  // Reenvío seguro de confirmación por correo para una orden completada del usuario actual
+  app.post('/api/orders/:orderRef/resend-email', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`resend_email:${ip}`, 10, 10 * 60 * 1000)) {
+      return res.status(429).json({ ok: false, error: 'Demasiados intentos. Espera unos minutos.' });
+    }
+
+    const orderRef = String(req.params.orderRef || '').trim();
+    const order = db.prepare(`SELECT * FROM orders WHERE order_ref = ?`).get(orderRef) as
+      | OrderRow
+      | undefined;
+    if (!order) {
+      return res.status(404).json({ ok: false, error: 'Orden no encontrada.' });
+    }
+
+    const callerUserId = getOrCreateUserId(req);
+    const authReq = req as AuthenticatedRequest;
+    const fbEmail = authReq.firebaseUser?.email?.trim().toLowerCase() || '';
+    const orderEmail = (order.customer_email || '').trim().toLowerCase();
+    const ownsOrder =
+      order.user_id === callerUserId ||
+      (Boolean(fbEmail) && Boolean(orderEmail) && fbEmail === orderEmail);
+
+    if (!ownsOrder) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Inicia sesión con la cuenta que realizó la orden para reenviar su confirmación.',
+      });
+    }
+
+    const result = await notifyOrderCompletedByRef(orderRef, fbEmail || order.customer_email);
+    if (!result.ok) {
+      return res.status(result.status === 'not_configured' ? 400 : 400).json(result);
+    }
+    return res.json(result);
+  });
+
+  // Webhook Stripe Checkout (firma verificada)
+  app.post('/api/webhooks/stripe', async (req, res) => {
+    const cfg = getCardGatewayConfig();
+    const rawBody = (req as express.Request & { rawBody?: string }).rawBody || '';
+    const sig = String(req.headers['stripe-signature'] || '');
+
+    if (!cfg.stripeWebhookSecret || !verifyStripeWebhookSignature(rawBody, sig, cfg.stripeWebhookSecret)) {
+      return res.status(401).json({ error: 'Firma de webhook Stripe inválida.' });
+    }
+
+    const event = req.body as {
+      type?: string;
+      data?: {
+        object?: {
+          id?: string;
+          payment_status?: string;
+          client_reference_id?: string;
+          metadata?: { order_ref?: string };
+        };
+      };
+    };
+
+    if (event.type === 'checkout.session.completed') {
+      const sess = event.data?.object;
+      const orderRef = sess?.client_reference_id || sess?.metadata?.order_ref || '';
+      if (orderRef && sess?.payment_status === 'paid') {
+        const order = db.prepare(`SELECT * FROM orders WHERE order_ref = ?`).get(orderRef) as OrderRow | undefined;
+        if (order && order.estado !== 'completed' && !order.provider_order_id) {
+          db.prepare(`UPDATE orders SET estado = 'paid', payment_id = ?, updated_at = ? WHERE id = ?`).run(
+            sess.id || order.payment_id || '',
+            new Date().toISOString(),
+            order.id
+          );
+          await deliverOrderToProvider(orderRef, 'webhook:stripe');
+        }
+      }
+    }
+    return res.json({ received: true });
+  });
+
+  // Webhook Binance Pay Merchant API (firma HMAC-SHA512 verificada)
+  app.post('/api/webhooks/binance', async (req, res) => {
+    const cfg = getBinanceConfig();
+    const rawBody = (req as express.Request & { rawBody?: string }).rawBody || '';
+    const timestamp = String(req.headers['binancepay-timestamp'] || '');
+    const nonce = String(req.headers['binancepay-nonce'] || '');
+    const signature = String(req.headers['binancepay-signature'] || '');
+
+    if (cfg.apiSecret && timestamp && nonce && signature) {
+      const expected = crypto
+        .createHmac('sha512', cfg.apiSecret)
+        .update(`${timestamp}\n${nonce}\n${rawBody}\n`)
+        .digest('hex')
+        .toUpperCase();
+      if (expected !== signature.toUpperCase()) {
+        return res.status(401).json({ returnCode: 'FAIL', returnMessage: 'Invalid signature' });
+      }
+    } else {
+      return res.status(401).json({ returnCode: 'FAIL', returnMessage: 'Binance Pay webhook secret missing' });
+    }
+
+    const body = req.body as {
+      bizStatus?: string;
+      data?: string | { merchantTradeNo?: string; prepayId?: string };
+    };
+    if (body.bizStatus === 'PAY_SUCCESS') {
+      let dataObj: { merchantTradeNo?: string; prepayId?: string } = {};
+      if (typeof body.data === 'string') {
+        try {
+          dataObj = JSON.parse(body.data);
+        } catch {
+          dataObj = {};
+        }
+      } else if (body.data && typeof body.data === 'object') {
+        dataObj = body.data;
+      }
+
+      const prepayId = String(dataObj.prepayId || '');
+      const order = prepayId
+        ? (db.prepare(`SELECT * FROM orders WHERE payment_id = ?`).get(prepayId) as OrderRow | undefined)
+        : undefined;
+      if (order && order.estado !== 'completed' && !order.provider_order_id) {
+        db.prepare(`UPDATE orders SET estado = 'paid', updated_at = ? WHERE id = ?`).run(
+          new Date().toISOString(),
+          order.id
+        );
+        await deliverOrderToProvider(order.order_ref, 'webhook:binance');
+      }
+    }
+
+    return res.json({ returnCode: 'SUCCESS', returnMessage: null });
   });
 
   // 5. Modo A: Webhook de pasarela (Wompi / Bold) con validación de firma, monto, moneda e idempotencia estricta
@@ -2281,7 +3022,18 @@ async function bootstrap() {
       value: string;
     }>;
     const settings: Record<string, string> = {};
-    const hiddenKeys = new Set(['centralone_api_key', 'telegram_bot_token']);
+    const hiddenKeys = new Set([
+      'centralone_api_key',
+      'telegram_bot_token',
+      'resend_api_key',
+      'smtp_pass',
+      'stripe_secret_key',
+      'stripe_webhook_secret',
+      'wompi_integrity_secret',
+      'mercadopago_access_token',
+      'binance_pay_api_key',
+      'binance_pay_secret',
+    ]);
     for (const s of settingsRows) {
       if (!hiddenKeys.has(s.key)) {
         settings[s.key] = s.value;
@@ -2295,6 +3047,11 @@ async function bootstrap() {
     const unreadNotifications = (
       db.prepare(`SELECT COUNT(*) as cnt FROM admin_notifications WHERE leida = 0`).get() as { cnt: number }
     ).cnt;
+    const recentEmails = db
+      .prepare(`SELECT order_ref, recipient_email, subject, status, provider, error_message, created_at FROM email_notifications ORDER BY created_at DESC LIMIT 15`)
+      .all();
+
+    const fxSnapshot = getFxRatesSnapshot();
 
     res.json({
       centralOneConfigured: isCentralOneConfigured(),
@@ -2319,7 +3076,172 @@ async function bootstrap() {
       adminNotifications,
       unreadNotifications,
       notificationConfig: getNotificationConfig(),
+      emailConfig: getEmailConfigPublicStatus(),
+      binanceConfig: getBinancePublicStatus(),
+      cardConfig: getCardGatewayPublicStatus(),
+      recentEmails,
+      currencies: {
+        countries: LATAM_COUNTRIES,
+        rates: fxSnapshot.rates,
+        overrides: fxSnapshot.overrides,
+        updatedAt: fxSnapshot.updatedAt,
+      },
     });
+  });
+
+  app.post('/api/admin/integrations/payments', requireAdmin, async (req, res) => {
+    const actor = (req as AuthenticatedRequest).adminActor || 'admin';
+    const now = new Date().toISOString();
+    const upsert = db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    );
+
+    const b = req.body || {};
+
+    // Validar formatos de llaves antes de guardar para evitar errores UNAUTHORIZED en checkout
+    if (typeof b.stripeSecretKey === 'string' && b.stripeSecretKey.trim() && b.stripeSecretKey.trim() !== '***') {
+      const sk = b.stripeSecretKey.trim();
+      if (!sk.startsWith('sk_') && !sk.startsWith('rk_')) {
+        return res.status(400).json({
+          ok: false,
+          error:
+            'La Stripe Secret Key debe empezar por sk_live_ o sk_test_ (no uses la clave pública pk_...).',
+        });
+      }
+    }
+
+    if (typeof b.wompiPublicKey === 'string' && b.wompiPublicKey.trim()) {
+      const wp = b.wompiPublicKey.trim();
+      if (!wp.startsWith('pub_')) {
+        return res.status(400).json({
+          ok: false,
+          error: 'La Wompi Public Key debe empezar por pub_prod_ o pub_test_.',
+        });
+      }
+    }
+
+    let mpSellerSite: string | null = null;
+    let mpSellerCurrency: string | null = null;
+
+    if (b.clearMercadoPago === true) {
+      db.prepare(`DELETE FROM app_settings WHERE key = 'mercadopago_access_token'`).run();
+    } else if (
+      typeof b.mercadopagoAccessToken === 'string' &&
+      b.mercadopagoAccessToken.trim() &&
+      b.mercadopagoAccessToken.trim() !== '***'
+    ) {
+      const mpTok = b.mercadopagoAccessToken.trim();
+      const fmt = inspectMercadoPagoTokenFormat(mpTok);
+      if (!fmt.valid) {
+        return res.status(400).json({
+          ok: false,
+          error: fmt.reason || 'Access Token de Mercado Pago inválido.',
+        });
+      }
+      const seller = await validateAndGetMercadoPagoSeller(mpTok);
+      if (!seller.ok) {
+        return res.status(400).json({
+          ok: false,
+          error:
+            seller.errorReason ||
+            'Mercado Pago rechazó ese Access Token. Verifica que sea el Access Token de Producción (APP_USR-...).',
+        });
+      }
+      mpSellerSite = seller.siteId || null;
+      mpSellerCurrency = seller.currency || null;
+    }
+
+    const stringFields: Array<[string, string]> = [
+      ['brebKey', 'breb_key'],
+      ['binancePayId', 'binance_pay_id'],
+      ['binanceAccountName', 'binance_account_name'],
+      ['binanceUsdtTrc20', 'binance_usdt_trc20'],
+      ['binanceUsdtBep20', 'binance_usdt_bep20'],
+      ['cardGatewayProvider', 'card_gateway_provider'],
+      ['wompiPublicKey', 'wompi_public_key'],
+    ];
+    for (const [bodyKey, dbKey] of stringFields) {
+      if (typeof b[bodyKey] === 'string') {
+        upsert.run(dbKey, b[bodyKey].trim(), now);
+      }
+    }
+
+    const secretFields: Array<[string, string]> = [
+      ['binanceApiKey', 'binance_pay_api_key'],
+      ['binanceApiSecret', 'binance_pay_secret'],
+      ['stripeSecretKey', 'stripe_secret_key'],
+      ['stripeWebhookSecret', 'stripe_webhook_secret'],
+      ['wompiIntegritySecret', 'wompi_integrity_secret'],
+      ['mercadopagoAccessToken', 'mercadopago_access_token'],
+    ];
+    for (const [bodyKey, dbKey] of secretFields) {
+      if (typeof b[bodyKey] === 'string' && b[bodyKey].trim() && b[bodyKey].trim() !== '***') {
+        upsert.run(dbKey, b[bodyKey].trim(), now);
+      }
+    }
+
+    recordAuditLog(actor, 'update_payment_integrations', 'app_settings', {
+      binanceUpdated: Boolean(b.binancePayId || b.binanceUsdtTrc20 || b.binanceUsdtBep20),
+      cardUpdated: Boolean(b.cardGatewayProvider || b.stripeSecretKey || b.wompiPublicKey || b.mercadopagoAccessToken || b.clearMercadoPago),
+      mpSellerSite,
+      mpSellerCurrency,
+    });
+
+    res.json({
+      ok: true,
+      mpSellerSite,
+      mpSellerCurrency,
+      binanceConfig: getBinancePublicStatus(),
+      cardConfig: getCardGatewayPublicStatus(),
+    });
+  });
+
+  app.post('/api/admin/integrations/email', requireAdmin, async (req, res) => {
+    const actor = (req as AuthenticatedRequest).adminActor || 'admin';
+    const { emailFrom, resendApiKey, smtpHost, smtpPort, smtpUser, smtpPass, smtpSecure, testEmailTo } = req.body || {};
+
+    saveEmailSettings({
+      emailFrom: typeof emailFrom === 'string' ? emailFrom : undefined,
+      resendApiKey: typeof resendApiKey === 'string' ? resendApiKey : undefined,
+      smtpHost: typeof smtpHost === 'string' ? smtpHost : undefined,
+      smtpPort: smtpPort !== undefined ? Number(smtpPort) : undefined,
+      smtpUser: typeof smtpUser === 'string' ? smtpUser : undefined,
+      smtpPass: typeof smtpPass === 'string' ? smtpPass : undefined,
+      smtpSecure: typeof smtpSecure === 'boolean' ? smtpSecure : undefined,
+    });
+
+    recordAuditLog(actor, 'update_email_settings', 'app_settings', {
+      smtpHost: smtpHost || null,
+      hasResend: Boolean(resendApiKey),
+    });
+
+    let testResult: { ok: boolean; status: string; error?: string } | null = null;
+    if (typeof testEmailTo === 'string' && testEmailTo.trim()) {
+      testResult = await sendRawTransactionalEmail({
+        to: testEmailTo.trim(),
+        subject: 'Prueba de notificaciones BooyahDrop',
+        html: '<p><strong>¡Correo conectado!</strong> Las notificaciones automáticas de entrega de diamantes de BooyahDrop están activas.</p>',
+        text: 'Correo conectado: las notificaciones automáticas de BooyahDrop están activas.',
+        orderRef: 'ADMIN-TEST',
+      });
+    }
+
+    res.json({
+      ok: true,
+      emailConfig: getEmailConfigPublicStatus(),
+      testResult,
+    });
+  });
+
+  app.post('/api/admin/currencies/refresh', requireAdmin, async (req, res) => {
+    const actor = (req as AuthenticatedRequest).adminActor || 'admin';
+    if (req.body?.overrides && typeof req.body.overrides === 'object') {
+      saveFxRateOverrides(req.body.overrides as Record<string, number>);
+    }
+    const result = await refreshFxRatesFromWeb(Boolean(req.body?.force !== false));
+    recordAuditLog(actor, 'refresh_latam_fx', 'app_settings', { source: result.source });
+    res.json(result);
   });
 
   app.post('/api/admin/providers/centralone', requireAdmin, async (req, res) => {
@@ -2428,6 +3350,18 @@ async function bootstrap() {
     const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
     const codes = Array.isArray(req.body?.deliveredCodes) ? req.body.deliveredCodes : undefined;
     const result = await completeOrderManually(req.params.orderRef, actor, codes);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/admin/orders/:orderRef/resend-email', requireAdmin, async (req, res) => {
+    const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
+    const explicitEmail = typeof req.body?.email === 'string' ? req.body.email.trim() : undefined;
+    const result = await notifyOrderCompletedByRef(req.params.orderRef, explicitEmail);
+    recordAuditLog(actor, 'resend_order_email', 'email_notifications', {
+      orderRef: req.params.orderRef,
+      status: result.status,
+      recipientEmail: result.recipientEmail,
+    });
     res.status(result.ok ? 200 : 400).json(result);
   });
 

@@ -18,6 +18,7 @@ import {
   recordAuditLog,
 } from './db.ts';
 import { broadcastLiveBoardUpdate } from './notifications.ts';
+import { sendOrderDeliveredEmail } from './emailNotifier.ts';
 import { getUserVipStats } from './vip.ts';
 
 export interface ProductRow {
@@ -67,6 +68,12 @@ export interface OrderRow {
   proof_hash?: string | null;
   verification_message?: string | null;
   proof_analysis?: string | null;
+  currency?: string;
+  monto_local?: number;
+  monto_usdt?: number;
+  fx_rate?: number;
+  country_code?: string;
+  external_checkout_url?: string | null;
   discount_pct: number;
   created_at: string;
   updated_at: string;
@@ -161,6 +168,8 @@ export async function deliverOrderToProvider(
   providerOrderId?: string | null;
   deliveredCodes?: string[];
   alreadyDelivered?: boolean;
+  emailStatus?: string | null;
+  notifiedEmail?: string | null;
   error?: string;
 }> {
   const now = new Date().toISOString();
@@ -355,25 +364,37 @@ export async function deliverOrderToProvider(
     `UPDATE orders SET estado = 'completed', provider_order_id = ?, delivered_codes = ?, updated_at = ? WHERE id = ?`
   ).run(providerOrderId, serializedCodes, completedAt, order.id);
 
-  applyPostDeliveryRewards(order, product, completedAt, actor, 'centralone', providerOrderId, deliveredCodes.length);
+  const emailRes = await applyPostDeliveryRewards(
+    order,
+    product,
+    completedAt,
+    actor,
+    'centralone',
+    providerOrderId,
+    deliveredCodes.length,
+    deliveredCodes
+  );
 
   return {
     ok: true,
     estado: 'completed',
     providerOrderId,
     deliveredCodes,
+    emailStatus: emailRes.emailStatus,
+    notifiedEmail: emailRes.notifiedEmail,
   };
 }
 
-function applyPostDeliveryRewards(
+async function applyPostDeliveryRewards(
   order: OrderRow,
   product: ProductRow,
   completedAt: string,
   actor: string,
   providerLabel: string,
   providerOrderId: string,
-  codesCount: number
-) {
+  codesCount: number,
+  deliveredCodes?: string[]
+): Promise<{ emailStatus: string | null; notifiedEmail: string | null }> {
   // Si es compra en COP, acreditar Fichas (con multiplicador VIP), Tickets de Sorteo y Misiones
   if (order.origen === 'compra' && order.monto_cop > 0) {
     const vipTier = getUserVipStats(order.user_id).currentTier;
@@ -440,6 +461,46 @@ function applyPostDeliveryRewards(
     origen: order.origen,
     completedAt,
   });
+
+  let emailStatus: string | null = null;
+  let notifiedEmail: string | null = null;
+
+  try {
+    const emailPromise = sendOrderDeliveredEmail({
+      orderRef: order.order_ref,
+      userId: order.user_id,
+      customerEmail: order.customer_email,
+      productName: product.nombre,
+      diamantes: product.diamantes,
+      playerId: order.player_id,
+      nickVerificado: order.nick_verificado,
+      montoCop: order.monto_cop,
+      currency: order.currency,
+      montoLocal: order.monto_local,
+      metodoPago: order.metodo_pago,
+      origen: order.origen,
+      deliveredAt: completedAt,
+      deliveredCodes,
+    });
+    const timeoutPromise = new Promise<null>((resolve) => {
+      setTimeout(() => resolve(null), 4500);
+    });
+    const result = await Promise.race([emailPromise, timeoutPromise]);
+    if (result) {
+      emailStatus = result.status;
+      notifiedEmail = result.recipientEmail;
+    } else {
+      emailStatus = 'sending';
+      void emailPromise.catch((err) => {
+        console.warn('Error diferido enviando correo de entrega:', err);
+      });
+    }
+  } catch (err) {
+    console.warn('Error enviando correo de entrega:', err);
+    emailStatus = 'failed';
+  }
+
+  return { emailStatus, notifiedEmail };
 }
 
 /**
@@ -455,6 +516,8 @@ export async function completeOrderManually(
   estado: string;
   providerOrderId?: string | null;
   alreadyDelivered?: boolean;
+  emailStatus?: string | null;
+  notifiedEmail?: string | null;
   error?: string;
 }> {
   const completedAt = new Date().toISOString();
@@ -513,12 +576,23 @@ export async function completeOrderManually(
     };
   }
 
-  applyPostDeliveryRewards(order, product, completedAt, actor, 'manual', providerOrderId, cleanCodes.length);
+  const emailRes = await applyPostDeliveryRewards(
+    order,
+    product,
+    completedAt,
+    actor,
+    'manual',
+    providerOrderId,
+    cleanCodes.length,
+    cleanCodes
+  );
 
   return {
     ok: true,
     estado: 'completed',
     providerOrderId,
+    emailStatus: emailRes.emailStatus,
+    notifiedEmail: emailRes.notifiedEmail,
   };
 }
 

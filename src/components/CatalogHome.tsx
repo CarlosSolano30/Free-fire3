@@ -18,13 +18,9 @@ import {
   History,
   LayoutGrid,
   List,
-  Medal,
-  PartyPopper,
-  Radio,
   Search,
   ShieldCheck,
   Sparkles,
-  Trophy,
   X,
   Zap,
 } from 'lucide-react';
@@ -33,19 +29,11 @@ import type {
   CatalogFacets,
   CatalogProduct,
   CatalogSortOption,
-  RecentDelivery,
-  RechargeRankingResponse,
   VipSummaryLite,
 } from '../types';
 import { GENERATED_IMAGES } from '../styles/tokens';
-import { formatCop } from '../utils/api';
-import {
-  fireCardSparkConfetti,
-  fireDeliveryConfetti,
-  fireFeedArrivalConfetti,
-  formatRelativeTimeEs,
-} from '../utils/celebration';
-import { playRechargeSuccessSound, playTone } from '../utils/sound';
+import { playTone } from '../utils/sound';
+import { useCurrency } from '../contexts/CurrencyContext';
 import { useToast } from '../contexts/ToastContext';
 import { AccountSyncBanner } from './AccountSyncBanner';
 
@@ -68,8 +56,6 @@ interface CatalogHomeProps {
   loading: boolean;
   loadingMore: boolean;
   autoDeliveryEnabled: boolean;
-  deliveries: RecentDelivery[];
-  rankingData: RechargeRankingResponse | null;
   vipSummary?: VipSummaryLite | null;
   onSelectProduct: (product: CatalogProduct) => void;
   onGoDynamics: () => void;
@@ -120,8 +106,6 @@ export function CatalogHome({
   loading,
   loadingMore,
   autoDeliveryEnabled,
-  deliveries,
-  rankingData,
   vipSummary,
   onSelectProduct,
   onGoDynamics,
@@ -129,8 +113,8 @@ export function CatalogHome({
   onGoOrdersLookup,
 }: CatalogHomeProps) {
   const { showToast } = useToast();
+  const { countries, selectedCountry, setCountryCode, formatProductPrice } = useCurrency();
   const [searchDraft, setSearchDraft] = useState(filters.q);
-  const [feedFilter, setFeedFilter] = useState<'todas' | 'compra' | 'canje'>('todas');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => {
     if (typeof window === 'undefined') return 'grid';
     try {
@@ -142,11 +126,6 @@ export function CatalogHome({
   const [expandedBrands, setExpandedBrands] = useState<Record<string, boolean>>({});
   const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
   const [showAllBrands, setShowAllBrands] = useState(false);
-  const [highlightedRef, setHighlightedRef] = useState<string | null>(null);
-  const [recentBanner, setRecentBanner] = useState<RecentDelivery | null>(null);
-  const [, setTimeTick] = useState(0);
-  const seenRefsRef = useRef<Set<string> | null>(null);
-  const feedContainerRef = useRef<HTMLElement | null>(null);
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
 
@@ -188,47 +167,6 @@ export function CatalogHome({
     }, 280);
     return () => clearTimeout(timer);
   }, [searchDraft, onChangeFilters]);
-
-  useEffect(() => {
-    const timer = setInterval(() => setTimeTick((t) => t + 1), 15000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    if (deliveries.length === 0) return;
-
-    const currentRefs = new Set(deliveries.map((d) => d.ref));
-    if (seenRefsRef.current === null) {
-      seenRefsRef.current = currentRefs;
-      const latest = deliveries[0];
-      const ageMs = Date.now() - new Date(latest.fecha).getTime();
-      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 45_000) {
-        setHighlightedRef(latest.ref);
-        setRecentBanner(latest);
-        fireFeedArrivalConfetti(feedContainerRef.current);
-      }
-      return;
-    }
-
-    const newlyArrived = deliveries.find((d) => !seenRefsRef.current?.has(d.ref));
-    seenRefsRef.current = currentRefs;
-
-    if (newlyArrived) {
-      setHighlightedRef(newlyArrived.ref);
-      setRecentBanner(newlyArrived);
-      playRechargeSuccessSound();
-      fireDeliveryConfetti();
-    }
-  }, [deliveries]);
-
-  useEffect(() => {
-    if (!highlightedRef) return;
-    const timer = setTimeout(() => {
-      setHighlightedRef(null);
-      setRecentBanner(null);
-    }, 9000);
-    return () => clearTimeout(timer);
-  }, [highlightedRef]);
 
   // Agrupar marcas de facetas filtradas según pestaña activa (Todos / Juegos / Tarjetas de Regalo)
   const availableBrands = useMemo(() => {
@@ -321,35 +259,12 @@ export function CatalogHome({
     return groups;
   }, [products, filters.sort]);
 
-  const filteredDeliveries =
-    feedFilter === 'todas'
-      ? deliveries
-      : deliveries.filter((d) => (feedFilter === 'canje' ? d.origen === 'canje' : d.origen !== 'canje'));
-
   const scrollToCatalog = () => {
     playTone('click');
     const el = document.getElementById('catalogo-paquetes');
     el?.scrollIntoView({ behavior: 'smooth' });
   };
 
-  const triggerFeedCelebration = (delivery: RecentDelivery, e: React.MouseEvent<HTMLElement>) => {
-    playRechargeSuccessSound();
-    setHighlightedRef(delivery.ref);
-    setRecentBanner(delivery);
-    fireCardSparkConfetti(e.currentTarget);
-  };
-
-  const triggerLatestGrandCelebration = () => {
-    if (deliveries.length === 0) return;
-    const latest = deliveries[0];
-    playRechargeSuccessSound();
-    setHighlightedRef(latest.ref);
-    setRecentBanner(latest);
-    fireDeliveryConfetti();
-  };
-
-  const rankingRows = rankingData?.ranking || [];
-  const rankingStats = rankingData?.stats || { totalOrders: 0, totalDiamonds: 0, uniquePlayers: 0 };
   const hasMore = products.length < total;
   const activeFilterCount =
     (filters.type !== 'all' ? 1 : 0) +
@@ -387,14 +302,14 @@ export function CatalogHome({
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         <div className="lg:col-span-7 flex flex-col justify-center space-y-3">
           <p className="text-xs font-medium text-blue-600 dark:text-blue-400">
-            Free Fire, Juegos Globales y Tarjetas Digitales · Pago en COP
+            Free Fire, Juegos Globales y Tarjetas Digitales · Precios en {selectedCountry.name} ({selectedCountry.currency})
           </p>
           <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-950 dark:text-white text-balance leading-[1.1]">
             Diamantes, Juegos y Tarjetas de Regalo al instante
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-            Recarga Free Fire y decenas de juegos por ID o compra pines Steam, Roblox, Netflix,
-            PlayStation, Xbox y Google Play pagando en pesos colombianos por Bre-B.
+            Recarga en toda Latinoamérica en tu moneda local ({selectedCountry.currency}) pagando con
+            Tarjeta Crédito/Débito, Binance Pay / USDT o Bre-B Colombia, con confirmación automática a tu correo.
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
@@ -484,347 +399,34 @@ export function CatalogHome({
           <Zap className="h-4 w-4 text-orange-500 shrink-0 mt-0.5" />
           <div>
             <p className="text-xs font-semibold text-slate-900 dark:text-white">
-              {autoDeliveryEnabled ? 'Auto-entrega inmediata' : 'Pago directo Bre-B'}
+              Bre-B, Binance y Tarjetas
             </p>
             <p className="text-[11px] text-slate-600 dark:text-slate-400">
-              {autoDeliveryEnabled
-                ? 'Acreditación automática al verificar'
-                : 'QR y llave oficial @CSO881'}
+              {selectedCountry.supportsBreb
+                ? 'Bre-B @CSO881, Binance USDT y Tarjeta'
+                : 'Binance Pay / USDT y Tarjeta internacional'}
             </p>
           </div>
         </div>
         <div className="flex items-start gap-2.5">
           <ShieldCheck className="h-4 w-4 text-blue-500 shrink-0 mt-0.5" />
           <div>
-            <p className="text-xs font-semibold text-slate-900 dark:text-white">Precios en pesos COP</p>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400">Precios competitivos sin sorpresas</p>
+            <p className="text-xs font-semibold text-slate-900 dark:text-white">
+              Precios en {selectedCountry.currency} ({selectedCountry.name})
+            </p>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400">Conversión justa sin sorpresas</p>
           </div>
         </div>
         <div className="flex items-start gap-2.5">
           <Sparkles className="h-4 w-4 text-orange-500 shrink-0 mt-0.5" />
           <div>
-            <p className="text-xs font-semibold text-slate-900 dark:text-white">Fichas por cada recarga</p>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400">Canjea paquetes y suma boletas</p>
+            <p className="text-xs font-semibold text-slate-900 dark:text-white">Alerta directa al correo</p>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400">Confirmación al acreditarse y Fichas</p>
           </div>
         </div>
       </section>
 
       <AccountSyncBanner compact />
-
-      {/* Feed en vivo de últimas entregas reales desde DB */}
-      <section
-        ref={feedContainerRef}
-        aria-label="Últimas entregas"
-        className="relative overflow-hidden rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] px-4 py-3.5 space-y-3"
-      >
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500" />
-            </span>
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-              Últimas entregas completadas
-            </h2>
-            <span className="text-xs text-slate-400 dark:text-slate-500" aria-hidden="true">·</span>
-            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-              <Radio className="h-3.5 w-3.5" />
-              Feed en vivo
-            </span>
-            {deliveries.length > 0 && (
-              <>
-                <span className="text-xs text-slate-400 dark:text-slate-500" aria-hidden="true">·</span>
-                <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
-                  {deliveries.length} despachos verificados
-                </span>
-              </>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div
-              role="tablist"
-              aria-label="Filtrar entregas"
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-[#171C28] p-1"
-            >
-              {(
-                [
-                  { id: 'todas', label: 'Todas' },
-                  { id: 'compra', label: 'Compras' },
-                  { id: 'canje', label: 'Canjes' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={feedFilter === tab.id}
-                  onClick={() => {
-                    playTone('click');
-                    setFeedFilter(tab.id);
-                  }}
-                  className={`min-h-[32px] rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    feedFilter === tab.id
-                      ? 'bg-white dark:bg-[#090B10] text-slate-950 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-
-            {deliveries.length > 0 && (
-              <button
-                type="button"
-                onClick={triggerLatestGrandCelebration}
-                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-orange-500/35 bg-orange-500/10 px-3 py-1.5 text-[11px] font-semibold text-orange-600 dark:text-orange-300 hover:bg-orange-500/20 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
-              >
-                <PartyPopper className="h-3.5 w-3.5" />
-                Celebrar última
-              </button>
-            )}
-          </div>
-        </div>
-
-        <AnimatePresence>
-          {recentBanner && (
-            <motion.div
-              key={recentBanner.ref}
-              initial={{ opacity: 0, y: -12, scale: 0.97 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -10, scale: 0.97 }}
-              transition={{ type: 'spring', stiffness: 360, damping: 24 }}
-              className="relative overflow-hidden flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/45 bg-gradient-to-r from-emerald-500/15 via-orange-500/10 to-blue-500/15 px-4 py-3 text-xs"
-            >
-              <motion.div
-                aria-hidden="true"
-                initial={{ x: '-120%' }}
-                animate={{ x: '240%' }}
-                transition={{ duration: 1.5, ease: [0.16, 1, 0.3, 1], repeat: 1, repeatDelay: 0.8 }}
-                className="pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/25 to-transparent -skew-x-12"
-              />
-
-              <div className="relative flex items-center gap-2.5 font-semibold text-slate-900 dark:text-white">
-                <motion.span
-                  initial={{ rotate: -18, scale: 0.7 }}
-                  animate={{ rotate: [0, -10, 10, 0], scale: 1 }}
-                  transition={{ duration: 0.55 }}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-orange-500/20 text-orange-500 shrink-0"
-                >
-                  <Gem className="h-4 w-4" />
-                </motion.span>
-                <span>
-                  ¡Booyah entregado!{' '}
-                  <span className="text-emerald-600 dark:text-emerald-400">{recentBanner.nick}</span> recibió{' '}
-                  <span className="text-orange-500">{recentBanner.producto}</span>
-                </span>
-              </div>
-
-              <div className="relative flex items-center gap-2 font-mono-num text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                <span>Ref #{recentBanner.ref}</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatRelativeTimeEs(recentBanner.fecha)}</span>
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {filteredDeliveries.length === 0 ? (
-          <div className="flex items-center justify-between gap-4 rounded-xl border border-dashed border-slate-200 dark:border-white/[0.1] bg-slate-50/70 dark:bg-[#090B10]/60 px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
-            <span>
-              {deliveries.length === 0
-                ? 'Monitoreando entregas en vivo. Selecciona un paquete para realizar la primera recarga del día.'
-                : 'No hay despachos recientes bajo este filtro. Cambia a Todas para ver todo el historial.'}
-            </span>
-            <span className="font-mono-num text-emerald-600 dark:text-emerald-400 font-semibold shrink-0">
-              {deliveries.length === 0 ? 'En espera' : 'Sin coincidencias'}
-            </span>
-          </div>
-        ) : (
-          <div className="flex gap-3.5 overflow-x-auto pb-1.5 snap-x snap-mandatory">
-            <AnimatePresence initial={false} mode="popLayout">
-              {filteredDeliveries.map((d, idx) => {
-                const isFresh = highlightedRef === d.ref;
-                const isLatest = idx === 0;
-                return (
-                  <motion.button
-                    key={`${d.ref}-${d.fecha}`}
-                    type="button"
-                    layout
-                    onClick={(e) => triggerFeedCelebration(d, e)}
-                    initial={{ opacity: 0, y: -14, scale: 0.94 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.9 }}
-                    whileHover={{ y: -3 }}
-                    whileTap={{ scale: 0.98 }}
-                    transition={{ type: 'spring', stiffness: 320, damping: 24 }}
-                    className={`relative snap-start shrink-0 min-w-[260px] text-left rounded-xl border px-4 py-3.5 text-xs transition-colors overflow-hidden ${
-                      isFresh
-                        ? 'border-emerald-500/65 bg-gradient-to-br from-emerald-500/15 via-orange-500/10 to-white dark:to-[#171C28] shadow-sm'
-                        : isLatest
-                        ? 'border-orange-500/40 bg-slate-50 dark:bg-[#171C28]'
-                        : 'border-slate-200 dark:border-white/[0.06] bg-slate-50 dark:bg-[#171C28] hover:border-blue-500/40'
-                    }`}
-                  >
-                    <div className="relative flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-950 dark:text-white">
-                        <CheckCircle2
-                          className={`h-3.5 w-3.5 shrink-0 ${
-                            isFresh || isLatest ? 'text-emerald-500' : 'text-blue-500'
-                          }`}
-                        />
-                        {d.nick}
-                      </span>
-                      <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
-                        {formatRelativeTimeEs(d.fecha)}
-                      </span>
-                    </div>
-
-                    <div className="relative mt-1.5 flex items-center justify-between gap-2">
-                      <p className="font-semibold text-orange-500 truncate">{d.producto}</p>
-                      {typeof d.diamantes === 'number' && d.diamantes > 0 && (
-                        <span className="inline-flex items-center gap-1 font-mono-num text-[11px] font-bold text-sky-600 dark:text-sky-400 shrink-0">
-                          <Gem className="h-3 w-3" />
-                          {d.diamantes.toLocaleString('es-CO')}
-                        </span>
-                      )}
-                    </div>
-
-                    <p className="relative text-slate-500 dark:text-slate-400 mt-1 font-mono-num">
-                      Ref #{d.ref} · {d.region} · {d.origen === 'canje' ? 'Canje' : 'Compra'}
-                    </p>
-                  </motion.button>
-                );
-              })}
-            </AnimatePresence>
-          </div>
-        )}
-      </section>
-
-      {/* Ranking público en vivo de recargas */}
-      <section
-        aria-label="Ranking en vivo de recargas"
-        className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-4 sm:p-5 space-y-3.5"
-      >
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
-                <Trophy className="h-4 w-4" />
-              </span>
-              <h2 className="font-display text-lg sm:text-xl font-bold text-slate-950 dark:text-white">
-                Ranking en vivo de Recargas
-              </h2>
-              <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                Actualizado en vivo
-              </span>
-            </div>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Top jugadores verificados por diamantes y recargas acreditadas en la plataforma. Se actualiza automáticamente con cada entrega.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2.5 shrink-0">
-            <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] px-3.5 py-2 text-center">
-              <p className="text-[10px] text-slate-500">Recargas totales</p>
-              <p className="font-mono-num text-sm font-extrabold text-slate-950 dark:text-white">
-                {rankingStats.totalOrders.toLocaleString('es-CO')}
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] px-3.5 py-2 text-center">
-              <p className="text-[10px] text-slate-500">Diamantes enviados</p>
-              <p className="font-mono-num text-sm font-extrabold text-sky-600 dark:text-sky-400">
-                {rankingStats.totalDiamonds.toLocaleString('es-CO')}
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] px-3.5 py-2 text-center">
-              <p className="text-[10px] text-slate-500">Jugadores</p>
-              <p className="font-mono-num text-sm font-extrabold text-orange-500">
-                {rankingStats.uniquePlayers.toLocaleString('es-CO')}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {rankingRows.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/[0.1] bg-slate-50/70 dark:bg-[#090B10]/60 px-5 py-6 text-center space-y-2">
-            <p className="text-sm font-semibold text-slate-900 dark:text-white">
-              Tabla de posiciones abierta · Sé el #1 del ranking hoy
-            </p>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Apenas se apruebe y acredite la primera recarga, aparecerá aquí automáticamente en tiempo real.
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {rankingRows.map((item) => {
-              const isTop1 = item.rank === 1;
-              const isTop2 = item.rank === 2;
-              const isTop3 = item.rank === 3;
-              return (
-                <div
-                  key={`${item.rank}-${item.playerIdMasked}`}
-                  className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 transition-colors ${
-                    isTop1
-                      ? 'border-amber-500/45 bg-gradient-to-r from-amber-500/12 to-orange-500/5'
-                      : isTop2
-                      ? 'border-slate-300 dark:border-slate-500/35 bg-slate-50 dark:bg-[#171C28]'
-                      : isTop3
-                      ? 'border-orange-700/30 bg-orange-500/5'
-                      : 'border-slate-200 dark:border-white/[0.06] bg-slate-50/60 dark:bg-[#171C28]/60'
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={`inline-flex h-9 w-9 items-center justify-center rounded-xl font-mono-num text-xs font-extrabold shrink-0 ${
-                        isTop1
-                          ? 'bg-amber-500 text-slate-950'
-                          : isTop2
-                          ? 'bg-slate-300 dark:bg-slate-600 text-slate-950 dark:text-white'
-                          : isTop3
-                          ? 'bg-orange-600 text-white'
-                          : 'bg-slate-200 dark:bg-white/[0.08] text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      {isTop1 ? <Crown className="h-4 w-4" /> : isTop2 || isTop3 ? <Medal className="h-4 w-4" /> : `#${item.rank}`}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-950 dark:text-white truncate">
-                        {item.nick}
-                      </p>
-                      <p className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
-                        ID {item.playerIdMasked} · {item.totalRecargas}{' '}
-                        {item.totalRecargas === 1 ? 'recarga' : 'recargas'} · {formatRelativeTimeEs(item.ultimaRecarga)}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="text-right shrink-0">
-                    {item.totalDiamantes > 0 ? (
-                      <>
-                        <p className="inline-flex items-center gap-1 font-mono-num text-sm font-extrabold text-sky-600 dark:text-sky-400">
-                          <Gem className="h-3.5 w-3.5" />
-                          {item.totalDiamantes.toLocaleString('es-CO')}
-                        </p>
-                        <p className="text-[10px] text-slate-500">Diamantes</p>
-                      </>
-                    ) : (
-                      <>
-                        <p className="font-mono-num text-sm font-extrabold text-emerald-600 dark:text-emerald-400">
-                          {item.totalRecargas} {item.totalRecargas === 1 ? 'recarga' : 'recargas'}
-                        </p>
-                        <p className="text-[10px] text-slate-500">{item.brand || 'Completada'}</p>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
 
       {/* Catálogo compacto y organizado por juegos y regiones */}
       <section id="catalogo-paquetes" className="space-y-4">
@@ -834,11 +436,35 @@ export function CatalogHome({
               Catálogo Organizado de Juegos y Tarjetas
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Vista compacta agrupada por juego y región en pesos colombianos (COP).
+              Vista compacta en <span className="font-semibold text-slate-900 dark:text-white">{selectedCountry.name} ({selectedCountry.currency})</span> · Selecciona tu país para ver tu moneda local.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 self-start">
+            <label htmlFor="country-currency-select" className="sr-only">
+              País y moneda local
+            </label>
+            <select
+              id="country-currency-select"
+              aria-label="Seleccionar país y moneda local"
+              value={selectedCountry.code}
+              onChange={(e) => {
+                const nextCode = e.target.value;
+                const found = countries.find((c) => c.code === nextCode);
+                playTone('click');
+                setCountryCode(nextCode);
+                if (found) {
+                  notifyFilter(`Precios en ${found.name} (${found.currency})`);
+                }
+              }}
+              className="min-h-[38px] rounded-xl border border-orange-500/45 bg-orange-500/10 px-3 py-1 text-xs font-semibold text-orange-700 dark:text-orange-300 focus:border-orange-500 focus:outline-none"
+            >
+              {countries.map((c) => (
+                <option key={c.code} value={c.code} className="bg-white dark:bg-[#11151E] text-slate-900 dark:text-white">
+                  {c.name} · {c.currency}
+                </option>
+              ))}
+            </select>
             <div
               role="tablist"
               aria-label="Filtrar por tipo de producto"
@@ -1518,7 +1144,7 @@ export function CatalogHome({
 
                                     <div className="flex items-center gap-2 shrink-0">
                                       <span className="font-mono-num text-xs font-extrabold text-slate-950 dark:text-white tabular-nums">
-                                        {formatCop(product.precio_venta_cop)}
+                                        {formatProductPrice(product)}
                                       </span>
                                       <button
                                         type="button"
@@ -1613,7 +1239,7 @@ export function CatalogHome({
 
                                     <div className="mt-1.5 pt-1.5 border-t border-slate-200/70 dark:border-white/[0.06] flex items-center justify-between gap-1">
                                       <span className="font-mono-num text-xs font-extrabold text-slate-950 dark:text-white tabular-nums truncate">
-                                        {formatCop(product.precio_venta_cop)}
+                                        {formatProductPrice(product)}
                                       </span>
                                       <span className="rounded bg-orange-500/12 px-1.5 py-0.5 text-[10px] font-bold text-orange-600 dark:text-orange-400 group-hover:bg-orange-500 group-hover:text-white transition-colors whitespace-nowrap shrink-0">
                                         {isGiftCard ? 'Comprar' : 'Recargar'}

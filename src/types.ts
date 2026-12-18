@@ -1,12 +1,71 @@
 export type CatalogSortOption = 'recommended' | 'popular' | 'price_asc' | 'price_desc' | 'name_asc';
 export type CatalogCardCategory = 'all' | 'gaming' | 'stores' | 'streaming' | 'prepaid';
 
+export interface LatamCountryConfig {
+  code: string;
+  name: string;
+  currency: string;
+  symbol: string;
+  locale: string;
+  defaultRatePerUsd: number;
+  fxRate?: number;
+  roundingStep: number;
+  decimals: number;
+  supportsBreb: boolean;
+}
+
+export interface BinancePublicStatus {
+  enabled: boolean;
+  apiConfigured: boolean;
+  manualConfigured: boolean;
+  payId: string;
+  accountName: string;
+  usdtTrc20: string;
+  usdtBep20: string;
+}
+
+export interface CardGatewayPublicStatus {
+  enabled: boolean;
+  preferred: 'auto' | 'stripe' | 'wompi' | 'mercadopago' | string;
+  stripeConfigured: boolean;
+  wompiConfigured: boolean;
+  mercadopagoConfigured: boolean;
+  mercadopagoInvalidReason?: string | null;
+}
+
+export interface PaymentMethodsStatus {
+  breb: boolean;
+  binance: BinancePublicStatus;
+  card: CardGatewayPublicStatus;
+}
+
+export interface CurrenciesResponse {
+  countries: LatamCountryConfig[];
+  rates: Record<string, number>;
+  updatedAt: string | null;
+  paymentMethods: PaymentMethodsStatus;
+}
+
+export interface EmailConfigStatus {
+  configured: boolean;
+  provider: 'resend' | 'smtp' | 'none' | string;
+  from: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpUser: string;
+  hasResendKey: boolean;
+  hasSmtpPass: boolean;
+}
+
 export interface CatalogProduct {
   id: string;
   nombre: string;
   diamantes: number;
   region: 'Colombia' | 'LATAM' | string;
   precio_venta_cop: number;
+  precio_local?: number;
+  precio_usdt?: number;
+  currency?: string;
   activo: number;
   redemption_coins: number | null;
   image_key: 'diamonds' | 'booyah' | 'giftcard' | 'game' | string;
@@ -59,6 +118,11 @@ export interface CatalogResponse {
     paymentGateway: string;
     brebKey: string;
     currency: string;
+    countryCode?: string;
+    countryName?: string;
+    fxRate?: number;
+    supportsBreb?: boolean;
+    paymentMethods?: PaymentMethodsStatus;
     autoDeliveryEnabled?: boolean;
     testMode: boolean;
   };
@@ -118,14 +182,42 @@ export interface ProofAnalysisResult {
   isValidReceipt: boolean;
   matched: boolean;
   amountMatched: boolean;
-  messageMatched: boolean;
+  destinationMatched?: boolean;
+  messageMatched?: boolean;
   detectedAmountCop: number | null;
+  detectedAmountUsdt?: number | null;
+  detectedTxId?: string | null;
   detectedMessage: string | null;
   detectedDestination: string | null;
   detectedStatus: string | null;
   confidence: number;
   reason: string;
   analyzedAt: string;
+}
+
+export interface BinanceSessionPayload {
+  mode: 'merchant_api' | 'direct_transfer' | 'unconfigured';
+  configured: boolean;
+  amountUsdt: number;
+  payId: string;
+  accountName: string;
+  usdtTrc20: string;
+  usdtBep20: string;
+  checkoutUrl: string | null;
+  qrDataUrl: string | null;
+  prepayId: string | null;
+  expiresAt?: string;
+}
+
+export interface CardCheckoutPayload {
+  configured: boolean;
+  provider: 'stripe' | 'wompi' | 'mercadopago' | 'none';
+  checkoutUrl: string | null;
+  sessionId: string | null;
+  currencyCharged: string;
+  amountCharged: number;
+  message?: string;
+  expiresAt?: string;
 }
 
 export interface OrderDetail {
@@ -141,6 +233,13 @@ export interface OrderDetail {
   requires_target?: number;
   delivered_codes?: string[] | null;
   monto_cop: number;
+  currency?: string;
+  monto_local?: number | null;
+  monto_usdt?: number | null;
+  country_code?: string | null;
+  customer_email?: string | null;
+  email_status?: string | null;
+  external_checkout_url?: string | null;
   metodo_pago: string;
   origen: 'compra' | 'canje' | string;
   estado:

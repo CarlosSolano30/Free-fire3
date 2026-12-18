@@ -173,10 +173,10 @@ export function LayoutChrome({
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
             <div>
               <p className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                BooyahDrop Colombia
+                BooyahDrop Latinoamérica
               </p>
               <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                Recargas y Tarjetas Digitales · Pagos en COP con Bre-B · Contacto:{' '}
+                Recargas y Tarjetas Digitales · Bre-B Colombia, Binance Pay / USDT y Tarjetas · Contacto:{' '}
                 <a
                   href="mailto:soporte@booyahdrop.com"
                   className="font-mono-num font-semibold text-orange-500 hover:underline"
