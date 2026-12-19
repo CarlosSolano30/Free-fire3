@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { Check, CheckCircle2, Clock, Coins, Copy, History, Search, ShieldAlert, XCircle } from 'lucide-react';
 import type { CatalogProduct, DynamicsOverview, OrderDetail } from '../types';
 import { apiFetch, formatOrderAmount } from '../utils/api';
@@ -9,6 +10,13 @@ import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { AccountSyncBanner } from './AccountSyncBanner';
 import { OrderStatusReceiptCard } from './OrderStatusAnimations';
+import {
+  PlayerIdErrorBanner,
+  PlayerIdInputAdornment,
+  PlayerIdLoadingCard,
+  PlayerIdVerifiedCheck,
+  VerifyIdButtonLabel,
+} from './PlayerIdStatusMotion';
 
 interface RedeemViewProps {
   products: CatalogProduct[];
@@ -188,53 +196,94 @@ export function RedeemStoreView({ products, onRedeemed }: RedeemViewProps) {
           ID destino para tu canje
         </p>
         <div className="flex flex-col sm:flex-row gap-3">
-          <input
-            type="text"
-            inputMode="numeric"
-            placeholder="Pega tu ID Free Fire (ej: 2379867405)"
-            value={playerId}
-            onChange={(e) => {
-              const cleaned = e.target.value.replace(/\D+/g, '').slice(0, 16);
-              setPlayerId(cleaned);
-              if (cleaned !== lastAutoIdRef.current) {
-                setVerifiedNick(null);
-                lastAutoIdRef.current = '';
-              }
-            }}
-            onPaste={(e) => {
-              const pasted = e.clipboardData.getData('text').replace(/\D+/g, '').slice(0, 16);
-              if (pasted.length >= 5) {
-                e.preventDefault();
-                setPlayerId(pasted);
-                void runLookup(pasted, { silent: false, force: true });
-              }
-            }}
-            className="min-h-[46px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-4 font-mono-num text-sm focus:border-blue-500 focus:outline-none"
-          />
-          <button
+          <div className="relative flex-1">
+            <input
+              type="text"
+              inputMode="numeric"
+              placeholder="Pega tu ID Free Fire (ej: 2379867405)"
+              value={playerId}
+              onChange={(e) => {
+                const cleaned = e.target.value.replace(/\D+/g, '').slice(0, 16);
+                setPlayerId(cleaned);
+                if (cleaned !== lastAutoIdRef.current) {
+                  setVerifiedNick(null);
+                  setErrorMsg(null);
+                  lastAutoIdRef.current = '';
+                }
+              }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData('text').replace(/\D+/g, '').slice(0, 16);
+                if (pasted.length >= 5) {
+                  e.preventDefault();
+                  setPlayerId(pasted);
+                  void runLookup(pasted, { silent: false, force: true });
+                }
+              }}
+              className={`min-h-[46px] w-full rounded-xl border bg-slate-50 dark:bg-[#090B10] pl-4 pr-10 font-mono-num text-sm transition-colors focus:outline-none ${
+                verifying
+                  ? 'border-blue-500/70 ring-2 ring-blue-500/15'
+                  : verifiedNick
+                  ? 'border-emerald-500/60 ring-2 ring-emerald-500/15'
+                  : errorMsg
+                  ? 'border-red-500/60 ring-2 ring-red-500/15'
+                  : 'border-slate-300 dark:border-white/[0.14] focus:border-blue-500'
+              }`}
+            />
+            <PlayerIdInputAdornment
+              verifying={verifying}
+              verified={Boolean(verifiedNick)}
+              hasError={Boolean(errorMsg)}
+            />
+          </div>
+          <motion.button
             type="submit"
             disabled={verifying}
-            className="min-h-[46px] rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            whileHover={verifying ? undefined : { scale: 1.015 }}
+            whileTap={verifying ? undefined : { scale: 0.97 }}
+            transition={{ type: 'spring', stiffness: 460, damping: 28 }}
+            className={`min-h-[46px] min-w-[136px] rounded-xl px-5 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-80 ${
+              verifiedNick && !verifying
+                ? 'bg-emerald-600 hover:bg-emerald-700'
+                : 'bg-blue-600 hover:bg-blue-700'
+            }`}
           >
-            {verifying ? 'Buscando nombre...' : 'Verificar ID'}
-          </button>
+            <VerifyIdButtonLabel
+              verifying={verifying}
+              verified={Boolean(verifiedNick)}
+              idleLabel="Verificar ID"
+              loadingLabel="Buscando..."
+              verifiedLabel="Verificado"
+            />
+          </motion.button>
         </div>
-        {verifying && !verifiedNick && (
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Consultando nombre del jugador...
-          </p>
-        )}
-        {verifiedNick && (
-          <p className="text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-            {nickLookupMode === 'verified' ? 'Jugador confirmado: ' : 'Referencia de ID: '}
-            <span className="font-bold">{verifiedNick}</span>
-          </p>
-        )}
-        {errorMsg && (
-          <p role="alert" className="text-sm text-red-600 dark:text-red-400">
-            {errorMsg}
-          </p>
-        )}
+        <AnimatePresence mode="wait" initial={false}>
+          {verifying && (
+            <PlayerIdLoadingCard
+              key="redeem-loading"
+              compact
+              label="Consultando nombre del jugador..."
+            />
+          )}
+          {!verifying && verifiedNick && (
+            <motion.div
+              key={`redeem-verified-${playerId.trim()}`}
+              initial={{ opacity: 0, y: 8, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -6, scale: 0.985 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 28 }}
+              className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 flex items-center gap-2.5 text-sm font-semibold text-emerald-700 dark:text-emerald-300"
+            >
+              <PlayerIdVerifiedCheck />
+              <span>
+                {nickLookupMode === 'verified' ? 'Jugador confirmado: ' : 'Referencia de ID: '}
+                <strong className="font-bold text-slate-950 dark:text-white">{verifiedNick}</strong>
+              </span>
+            </motion.div>
+          )}
+          {!verifying && errorMsg && (
+            <PlayerIdErrorBanner key={`redeem-err-${errorMsg}`} message={errorMsg} compact />
+          )}
+        </AnimatePresence>
       </form>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">

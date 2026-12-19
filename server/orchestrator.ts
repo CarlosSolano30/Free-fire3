@@ -42,6 +42,7 @@ export interface ProductRow {
   brand?: string;
   target_fields?: string | null;
   target_schema?: string | null;
+  previous_price_cop?: number | null;
   updated_at: string;
 }
 
@@ -63,6 +64,8 @@ export interface OrderRow {
   customer_whatsapp: string | null;
   client_ip: string | null;
   provider_order_id: string | null;
+  coupon_code?: string | null;
+  coupon_discount_cop?: number;
   delivered_codes?: string | null;
   target_payload?: string | null;
   proof_hash?: string | null;

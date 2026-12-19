@@ -30,21 +30,33 @@ import { askSupportBot, type ChatHistoryTurn } from './server/chatbot.ts';
 import {
   checkpointDatabase,
   computeActualMarginPct,
+  consumeCouponAtomic,
+  createCouponRecord,
   currentPeriodKey,
   db,
+  deleteCouponRecord,
   ensureWallet,
+  getAdminAnalytics,
   getAutoApproveSettings,
   getCentralOneMaskedKey,
   getDefaultMarginPct,
+  getEmailSubscriberCounts,
   getGoogleProfileByUserId,
+  getOrCreateEmailPreferences,
   getUsdCopRate,
   getUserNotificationEmail,
   initDatabase,
+  listAllCoupons,
+  listRecentEmailCampaigns,
   mergeGuestAccountToFirebaseUser,
   recalculateCatalogPrices,
   recordAuditLog,
   saveCentralOneApiKey,
+  setCouponActive,
+  unsubscribeEmailByToken,
+  updateEmailPreferences,
   upsertGoogleProfile,
+  validateCouponForAmount,
 } from './server/db.ts';
 import {
   claimDailyStreak,
@@ -100,8 +112,11 @@ import {
   isRealDeliverableEmail,
   notifyOrderCompletedByRef,
   saveEmailSettings,
+  sendCampaignBroadcastEmail,
   sendPendingOrderEmailsForUser,
+  sendPriceDropAlertEmail,
   sendRawTransactionalEmail,
+  sendWelcomeEmail,
 } from './server/emailNotifier.ts';
 import { analyzeBinanceProofDocument, analyzeBrebProofDocument } from './server/proofAnalyzer.ts';
 import {
@@ -246,11 +261,24 @@ async function bootstrap() {
   app.use('/api', (req, _res, next) => {
     const authReq = req as AuthenticatedRequest;
     if (authReq.firebaseUser) {
-      upsertGoogleProfile({
+      const { isNew } = upsertGoogleProfile({
         firebaseUid: authReq.firebaseUser.uid,
         email: authReq.firebaseUser.email,
         displayName: authReq.firebaseUser.name,
       });
+      if (isNew && isRealDeliverableEmail(authReq.firebaseUser.email)) {
+        const fbUserId = `fb_${authReq.firebaseUser.uid}`;
+        const wallet = ensureWallet(fbUserId);
+        const appBaseUrl = `${req.protocol}://${req.get('host') || ''}`;
+        void sendWelcomeEmail({
+          userId: fbUserId,
+          email: authReq.firebaseUser.email,
+          displayName: authReq.firebaseUser.name,
+          isNewAccount: true,
+          walletBalance: wallet.saldo,
+          appBaseUrl,
+        });
+      }
     }
     next();
   });
@@ -364,6 +392,18 @@ async function bootstrap() {
       if (m.ok) merge = m;
     }
 
+    const targetWallet = ensureWallet(targetUserId);
+    getOrCreateEmailPreferences(targetUserId, cleanEmail);
+    const appBaseUrl = `${req.protocol}://${req.get('host') || ''}`;
+    void sendWelcomeEmail({
+      userId: targetUserId,
+      email: cleanEmail,
+      displayName,
+      isNewAccount: true,
+      walletBalance: targetWallet.saldo,
+      appBaseUrl,
+    });
+
     const token = signToken(
       { typ: 'customer_account', uid: acctId, email: cleanEmail, name: displayName },
       60 * 60 * 24 * 30
@@ -445,6 +485,19 @@ async function bootstrap() {
     const pid = row.player_id || row.favorite_player_id || '';
     const hasRealEmail = isRealDeliverableEmail(row.email);
     const displayEmail = hasRealEmail ? row.email : '';
+    if (hasRealEmail) {
+      const targetWallet = ensureWallet(targetUserId);
+      getOrCreateEmailPreferences(targetUserId, displayEmail);
+      const appBaseUrl = `${req.protocol}://${req.get('host') || ''}`;
+      void sendWelcomeEmail({
+        userId: targetUserId,
+        email: displayEmail,
+        displayName: row.display_name,
+        isNewAccount: false,
+        walletBalance: targetWallet.saldo,
+        appBaseUrl,
+      });
+    }
     const token = signToken(
       { typ: 'customer_account', uid: row.id, email: displayEmail || pid, name: row.display_name },
       60 * 60 * 24 * 30
@@ -641,6 +694,144 @@ async function bootstrap() {
     return res.json({ ok: true });
   });
 
+  // Notificación de bienvenida por correo al iniciar sesión (Google o Correo, con cooldown anti-spam de 12h)
+  app.post('/api/auth/session-welcome', async (req, res) => {
+    const authReq = req as AuthenticatedRequest;
+    const userId = authReq.firebaseUser
+      ? `fb_${authReq.firebaseUser.uid}`
+      : authReq.accountUser
+      ? `acct_${authReq.accountUser.uid}`
+      : null;
+
+    if (!userId) {
+      return res.status(401).json({ ok: false, error: 'Sesión requerida.' });
+    }
+
+    const email = getUserNotificationEmail(userId) || authReq.firebaseUser?.email || '';
+    const wallet = ensureWallet(userId);
+    const gp = authReq.firebaseUser ? getGoogleProfileByUserId(userId) : null;
+    const displayName =
+      gp?.display_name || authReq.firebaseUser?.name || authReq.accountUser?.name || 'Jugador';
+    const isNewAccount = Boolean(req.body?.isNewAccount === true);
+    const appBaseUrl = `${req.protocol}://${req.get('host') || ''}`;
+
+    const result = await sendWelcomeEmail({
+      userId,
+      email,
+      displayName,
+      isNewAccount,
+      walletBalance: wallet.saldo,
+      appBaseUrl,
+    });
+
+    return res.json({
+      ok: true,
+      emailSent: result.ok && result.status === 'sent',
+      status: result.status,
+      emailConfigured: getEmailConfigPublicStatus().configured,
+    });
+  });
+
+  // Preferencias de correo (bienvenida, descuentos y novedades) del usuario autenticado
+  app.get('/api/auth/email-preferences', (req, res) => {
+    const authReq = req as AuthenticatedRequest;
+    const userId = authReq.firebaseUser
+      ? `fb_${authReq.firebaseUser.uid}`
+      : authReq.accountUser
+      ? `acct_${authReq.accountUser.uid}`
+      : null;
+
+    if (!userId) {
+      return res.status(401).json({ ok: false, error: 'Sesión requerida.' });
+    }
+
+    const email = getUserNotificationEmail(userId) || authReq.firebaseUser?.email || '';
+    const prefs = getOrCreateEmailPreferences(userId, email);
+    return res.json({
+      ok: true,
+      email: prefs.email,
+      hasRealEmail: isRealDeliverableEmail(prefs.email),
+      welcomeOptIn: prefs.welcome_opt_in === 1,
+      discountsOptIn: prefs.discounts_opt_in === 1,
+      newsOptIn: prefs.news_opt_in === 1,
+      marketingOptIn: prefs.marketing_opt_in === 1,
+    });
+  });
+
+  app.post('/api/auth/email-preferences', (req, res) => {
+    const authReq = req as AuthenticatedRequest;
+    const userId = authReq.firebaseUser
+      ? `fb_${authReq.firebaseUser.uid}`
+      : authReq.accountUser
+      ? `acct_${authReq.accountUser.uid}`
+      : null;
+
+    if (!userId) {
+      return res.status(401).json({ ok: false, error: 'Sesión requerida.' });
+    }
+
+    const email = getUserNotificationEmail(userId) || authReq.firebaseUser?.email || '';
+    const body = req.body || {};
+    const updated = updateEmailPreferences(userId, {
+      email,
+      welcomeOptIn: typeof body.welcomeOptIn === 'boolean' ? body.welcomeOptIn : undefined,
+      discountsOptIn: typeof body.discountsOptIn === 'boolean' ? body.discountsOptIn : undefined,
+      newsOptIn: typeof body.newsOptIn === 'boolean' ? body.newsOptIn : undefined,
+      marketingOptIn: typeof body.marketingOptIn === 'boolean' ? body.marketingOptIn : undefined,
+    });
+
+    return res.json({
+      ok: true,
+      email: updated.email,
+      hasRealEmail: isRealDeliverableEmail(updated.email),
+      welcomeOptIn: updated.welcome_opt_in === 1,
+      discountsOptIn: updated.discounts_opt_in === 1,
+      newsOptIn: updated.news_opt_in === 1,
+      marketingOptIn: updated.marketing_opt_in === 1,
+    });
+  });
+
+  // Baja rápida en 1 clic desde el pie de los correos (no afecta comprobantes de compra)
+  app.get('/api/email-preferences/unsubscribe', (req, res) => {
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const rawCat = typeof req.query.category === 'string' ? req.query.category : 'all';
+    const category: 'all' | 'discounts' | 'news' | 'welcome' =
+      rawCat === 'discounts' || rawCat === 'news' || rawCat === 'welcome' ? rawCat : 'all';
+    const result = unsubscribeEmailByToken(token, category);
+
+    const safeLabel =
+      category === 'discounts'
+        ? 'descuentos y promociones'
+        : category === 'news'
+        ? 'novedades y lanzamientos'
+        : category === 'welcome'
+        ? 'correos de bienvenida y acceso'
+        : 'correos promocionales y novedades';
+
+    const title = result.ok ? 'Preferencia actualizada' : 'Enlace no válido';
+    const body = result.ok
+      ? `Dejaste de recibir alertas de ${safeLabel}. Seguirás recibiendo tus comprobantes de entrega cuando compres diamantes.`
+      : 'No encontramos una suscripción activa con este enlace.';
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>${title} · BooyahDrop</title>
+  </head>
+  <body style="margin:0;background:#090b10;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;">
+    <div style="max-width:440px;width:100%;background:#111622;border:1px solid #1e293b;border-radius:16px;padding:28px;text-align:center;">
+      <div style="font-size:12px;font-weight:700;letter-spacing:0.12em;color:#f97316;text-transform:uppercase;">BooyahDrop</div>
+      <h1 style="margin:10px 0 8px 0;font-size:20px;">${title}</h1>
+      <p style="margin:0 0 20px 0;font-size:14px;color:#cbd5e1;line-height:1.55;">${body}</p>
+      <a href="/" style="display:inline-block;background:#f97316;color:#fff;text-decoration:none;font-weight:700;font-size:13px;padding:10px 18px;border-radius:10px;">Volver a BooyahDrop</a>
+    </div>
+  </body>
+</html>`);
+  });
+
   // Países y monedas LATAM + métodos de pago disponibles
   app.get('/api/currencies', (_req, res) => {
     const fx = getFxRatesSnapshot();
@@ -704,6 +895,7 @@ async function bootstrap() {
     const rawCardType = typeof req.query.cardType === 'string' ? req.query.cardType.trim() : 'all';
     const rawSort = typeof req.query.sort === 'string' ? req.query.sort.trim() : 'recommended';
     const redeemableOnly = req.query.redeemable === '1';
+    const offersOnly = req.query.offers === '1';
 
     const allowedCardTypes = new Set(['all', 'gaming', 'stores', 'streaming', 'prepaid']);
     const cardType = allowedCardTypes.has(rawCardType) ? rawCardType : 'all';
@@ -764,6 +956,9 @@ async function bootstrap() {
 
     if (redeemableOnly) {
       conditions.push('p.redemption_coins IS NOT NULL AND p.redemption_coins > 0');
+    }
+    if (offersOnly) {
+      conditions.push('p.previous_price_cop IS NOT NULL AND p.previous_price_cop > p.precio_venta_cop');
     }
 
     if (cardType !== 'all') {
@@ -882,7 +1077,7 @@ async function bootstrap() {
     }
 
     const baseSelectSql = `
-      SELECT p.id, p.nombre, p.diamantes, p.region, p.costo_proveedor_usdt, p.precio_venta_cop, p.activo, p.redemption_coins, p.image_key,
+      SELECT p.id, p.nombre, p.diamantes, p.region, p.costo_proveedor_usdt, p.precio_venta_cop, p.previous_price_cop, p.activo, p.redemption_coins, p.image_key,
              p.provider_name, p.product_type, p.requires_target, p.brand, p.target_fields, p.updated_at,
              COALESCE(pop.sales_count, 0) AS sales_count,
              CASE WHEN COALESCE(p.product_type, 'game_topup') = 'gift_card' THEN (${giftCardCategorySql}) ELSE NULL END AS card_category
@@ -910,6 +1105,7 @@ async function bootstrap() {
       region: string;
       costo_proveedor_usdt: number;
       precio_venta_cop: number;
+      previous_price_cop: number | null;
       activo: number;
       redemption_coins: number | null;
       image_key: string;
@@ -1314,6 +1510,29 @@ async function bootstrap() {
     });
   });
 
+  // 2.5 Validación pública de cupón promocional (el descuento final siempre se recalcula al crear la orden)
+  app.post('/api/coupons/validate', (req, res) => {
+    const { code, amountCop } = req.body || {};
+    const result = validateCouponForAmount({
+      code: String(code || ''),
+      amountCop: Number(amountCop) || 0,
+    });
+    if (!result.valid) {
+      return res.status(400).json({ valid: false, error: result.error });
+    }
+    return res.json({
+      valid: true,
+      code: result.coupon.code,
+      description: result.coupon.description,
+      discountType: result.coupon.discount_type,
+      discountValue: result.coupon.discount_value,
+      discountCop: result.discountCop,
+      finalAmountCop: result.finalAmountCop,
+      minOrderCop: result.coupon.min_order_cop,
+      summary: result.summary,
+    });
+  });
+
   // 3. Creación de orden de compra multi-país (Bre-B Colombia, Binance Pay / USDT, Tarjeta Crédito/Débito)
   app.post('/api/orders', async (req, res) => {
     const authReq = req as AuthenticatedRequest;
@@ -1326,6 +1545,7 @@ async function bootstrap() {
       targetPayload,
       metodoPago,
       applyDiscount,
+      couponCode,
       currency,
       countryCode,
       customerEmail,
@@ -1484,24 +1704,51 @@ async function bootstrap() {
       fxRate: activeFxRate,
     });
 
-    const finalMontoCop =
+    const subtotalAfterPctCop =
       discountPct > 0
         ? Math.max(1000, Math.round((product.precio_venta_cop * (1 - discountPct / 100)) / 100) * 100)
         : product.precio_venta_cop;
 
+    // Cupón promocional opcional validado 100% en el servidor
+    let appliedCouponId: string | null = null;
+    let appliedCouponCode: string | null = null;
+    let couponDiscountCop = 0;
+    const rawCouponInput = typeof couponCode === 'string' ? couponCode.trim() : '';
+    if (rawCouponInput) {
+      const couponCheck = validateCouponForAmount({
+        code: rawCouponInput,
+        amountCop: subtotalAfterPctCop,
+      });
+      if (!couponCheck.valid) {
+        return res.status(400).json({ error: couponCheck.error });
+      }
+      appliedCouponId = couponCheck.coupon.id;
+      appliedCouponCode = couponCheck.coupon.code;
+      couponDiscountCop = couponCheck.discountCop;
+    }
+
+    const minSafeCop = product.costo_proveedor_cop > 0 ? Math.round((product.costo_proveedor_cop * 1.05) / 100) * 100 : 1000;
+    const rawFinalCop = Math.max(1000, subtotalAfterPctCop - couponDiscountCop);
+    const finalMontoCop = Math.max(Math.min(minSafeCop, subtotalAfterPctCop), rawFinalCop);
+    if (appliedCouponCode) {
+      couponDiscountCop = Math.max(0, subtotalAfterPctCop - finalMontoCop);
+    }
+
+    const effectiveRatio = product.precio_venta_cop > 0 ? finalMontoCop / product.precio_venta_cop : 1;
+
     const finalMontoLocal =
       country.currency === 'COP'
         ? finalMontoCop
-        : discountPct > 0
+        : effectiveRatio < 0.9999
         ? Math.max(
             country.roundingStep,
-            Number((Math.ceil((localizedBase.precioLocal * (1 - discountPct / 100)) / country.roundingStep) * country.roundingStep).toFixed(country.decimals))
+            Number((Math.ceil((localizedBase.precioLocal * effectiveRatio) / country.roundingStep) * country.roundingStep).toFixed(country.decimals))
           )
         : localizedBase.precioLocal;
 
     const rawUsdtAfterDisc =
-      discountPct > 0 ? localizedBase.precioUsdt * (1 - discountPct / 100) : localizedBase.precioUsdt;
-    const minSafeUsdt = product.costo_proveedor_usdt > 0 ? product.costo_proveedor_usdt * 1.12 : 0.1;
+      effectiveRatio < 0.9999 ? localizedBase.precioUsdt * effectiveRatio : localizedBase.precioUsdt;
+    const minSafeUsdt = product.costo_proveedor_usdt > 0 ? product.costo_proveedor_usdt * 1.05 : 0.1;
     const finalMontoUsdt = Number(Math.max(0.1, minSafeUsdt, rawUsdtAfterDisc).toFixed(2));
 
     const orderId = ulid();
@@ -1558,14 +1805,21 @@ async function bootstrap() {
       };
     }
 
+    if (appliedCouponId) {
+      const consumed = consumeCouponAtomic(appliedCouponId);
+      if (!consumed) {
+        return res.status(409).json({ error: 'Este cupón ya no tiene usos disponibles.' });
+      }
+    }
+
     db.prepare(
       `INSERT INTO orders (
         id, order_ref, user_id, player_id, nick_verificado, product_id, monto_cop,
         currency, monto_local, monto_usdt, fx_rate, country_code,
         metodo_pago, origen, estado, payment_id, external_checkout_url,
         customer_email, customer_whatsapp, client_ip,
-        target_payload, verification_message, discount_pct, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+        target_payload, verification_message, discount_pct, coupon_code, coupon_discount_cop, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
     ).run(
       orderId,
       orderRef,
@@ -1588,6 +1842,8 @@ async function bootstrap() {
       ip,
       serializedTargetPayload,
       discountPct,
+      appliedCouponCode,
+      couponDiscountCop,
       now,
       now
     );
@@ -3052,6 +3308,8 @@ async function bootstrap() {
       .all();
 
     const fxSnapshot = getFxRatesSnapshot();
+    const emailSubscribers = getEmailSubscriberCounts();
+    const emailCampaigns = listRecentEmailCampaigns(15);
 
     res.json({
       centralOneConfigured: isCentralOneConfigured(),
@@ -3077,6 +3335,8 @@ async function bootstrap() {
       unreadNotifications,
       notificationConfig: getNotificationConfig(),
       emailConfig: getEmailConfigPublicStatus(),
+      emailSubscribers,
+      emailCampaigns,
       binanceConfig: getBinancePublicStatus(),
       cardConfig: getCardGatewayPublicStatus(),
       recentEmails,
@@ -3231,6 +3491,53 @@ async function bootstrap() {
       ok: true,
       emailConfig: getEmailConfigPublicStatus(),
       testResult,
+    });
+  });
+
+  app.get('/api/admin/email-campaigns', requireAdmin, (_req, res) => {
+    res.json({
+      ok: true,
+      subscribers: getEmailSubscriberCounts(),
+      campaigns: listRecentEmailCampaigns(25),
+      emailConfig: getEmailConfigPublicStatus(),
+    });
+  });
+
+  app.post('/api/admin/email-campaigns/send', requireAdmin, async (req, res) => {
+    const actor = (req as AuthenticatedRequest).adminActor || 'admin';
+    const b = req.body || {};
+    const category: 'discount' | 'news' = b.category === 'discount' ? 'discount' : 'news';
+    const appBaseUrl = `${req.protocol}://${req.get('host') || ''}`;
+
+    const result = await sendCampaignBroadcastEmail({
+      category,
+      title: String(b.title || ''),
+      subject: String(b.subject || ''),
+      message: String(b.message || ''),
+      discountCode: typeof b.discountCode === 'string' ? b.discountCode : undefined,
+      discountPct: b.discountPct !== undefined && b.discountPct !== '' ? Number(b.discountPct) : null,
+      ctaLabel: typeof b.ctaLabel === 'string' ? b.ctaLabel : undefined,
+      ctaUrl: typeof b.ctaUrl === 'string' ? b.ctaUrl : undefined,
+      createdBy: actor,
+      testEmailTo: typeof b.testEmailTo === 'string' && b.testEmailTo.trim() ? b.testEmailTo.trim() : undefined,
+      appBaseUrl,
+    });
+
+    if (!result.isTest) {
+      recordAuditLog(actor, 'send_email_campaign', 'email_campaigns', {
+        category,
+        campaignId: result.campaignId || null,
+        recipientsCount: result.recipientsCount,
+        sentCount: result.sentCount,
+        failedCount: result.failedCount,
+        status: result.status,
+      });
+    }
+
+    res.status(result.ok ? 200 : 400).json({
+      ...result,
+      subscribers: getEmailSubscriberCounts(),
+      campaigns: listRecentEmailCampaigns(20),
     });
   });
 
@@ -3395,24 +3702,110 @@ async function bootstrap() {
     // Regla de negocio: si el margen cae bajo 12%, el producto se inactiva solo (salvo reactivación explícita del admin)
     const nextActive = nextMargin < 12 ? 0 : req.body?.activo !== undefined ? (req.body.activo ? 1 : 0) : 1;
 
+    const oldPriceCop = Number(product.precio_venta_cop || 0);
+    const priceDropped =
+      nextActive === 1 &&
+      roundedCop < oldPriceCop &&
+      (oldPriceCop - roundedCop >= 500 || (oldPriceCop - roundedCop) / oldPriceCop >= 0.05);
+
+    const existingPrev = product.previous_price_cop ? Number(product.previous_price_cop) : null;
+    const nextPreviousPrice = priceDropped
+      ? oldPriceCop
+      : existingPrev && roundedCop < existingPrev
+      ? existingPrev
+      : null;
+
     db.prepare(
-      `UPDATE products SET precio_venta_cop = ?, margen_pct = ?, activo = ?, custom_price_locked = 1, updated_at = ? WHERE id = ?`
-    ).run(roundedCop, nextMargin, nextActive, new Date().toISOString(), product.id);
+      `UPDATE products SET precio_venta_cop = ?, previous_price_cop = ?, margen_pct = ?, activo = ?, custom_price_locked = 1, updated_at = ? WHERE id = ?`
+    ).run(roundedCop, nextPreviousPrice, nextMargin, nextActive, new Date().toISOString(), product.id);
+
+    if (priceDropped) {
+      const appBaseUrl = `${req.protocol}://${req.get('host') || ''}`;
+      void sendPriceDropAlertEmail({
+        productName: product.nombre,
+        brand: product.brand,
+        oldPriceCop,
+        newPriceCop: roundedCop,
+        createdBy: actor,
+        appBaseUrl,
+      });
+    }
 
     recordAuditLog(actor, 'update_product_price', 'products', {
       productId: product.id,
       precioVentaCop: roundedCop,
+      previousPriceCop: nextPreviousPrice,
       margenPct: nextMargin,
       activo: Boolean(nextActive),
+      priceDropAlertTriggered: priceDropped,
     });
 
     res.json({
       ok: true,
       precioVentaCop: roundedCop,
+      previousPriceCop: nextPreviousPrice,
       margenPct: nextMargin,
       activo: Boolean(nextActive),
       autoInactivated: nextMargin < 12,
+      priceDropAlertTriggered: priceDropped,
     });
+  });
+
+  // Cupones promocionales (Admin)
+  app.get('/api/admin/coupons', requireAdmin, (_req, res) => {
+    res.json({ coupons: listAllCoupons() });
+  });
+
+  app.post('/api/admin/coupons', requireAdmin, (req, res) => {
+    const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
+    const { code, description, discountType, discountValue, minOrderCop, maxUses, expiresAt } = req.body || {};
+    const result = createCouponRecord({
+      code: String(code || ''),
+      description: String(description || ''),
+      discountType: discountType === 'fixed' ? 'fixed' : 'pct',
+      discountValue: Number(discountValue) || 0,
+      minOrderCop: Number(minOrderCop) || 0,
+      maxUses: maxUses === '' || maxUses === null || maxUses === undefined ? null : Number(maxUses),
+      expiresAt: expiresAt ? String(expiresAt) : null,
+      createdBy: actor,
+    });
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error });
+    }
+    recordAuditLog(actor, 'create_coupon', 'coupons', {
+      code: result.coupon.code,
+      discountType: result.coupon.discount_type,
+      discountValue: result.coupon.discount_value,
+    });
+    return res.status(201).json({ ok: true, coupon: result.coupon });
+  });
+
+  app.patch('/api/admin/coupons/:id', requireAdmin, (req, res) => {
+    const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
+    const active = Boolean(req.body?.active);
+    const updated = setCouponActive(String(req.params.id || ''), active);
+    if (!updated) {
+      return res.status(404).json({ error: 'Cupón no encontrado.' });
+    }
+    recordAuditLog(actor, 'toggle_coupon', 'coupons', { id: req.params.id, active });
+    return res.json({ ok: true, active });
+  });
+
+  app.delete('/api/admin/coupons/:id', requireAdmin, (req, res) => {
+    const actor = (req as express.Request & { adminActor?: string }).adminActor || 'admin';
+    const deleted = deleteCouponRecord(String(req.params.id || ''));
+    if (!deleted) {
+      return res.status(404).json({ error: 'Cupón no encontrado.' });
+    }
+    recordAuditLog(actor, 'delete_coupon', 'coupons', { id: req.params.id });
+    return res.json({ ok: true });
+  });
+
+  // Analítica simple de ventas y cupones (Admin)
+  app.get('/api/admin/analytics', requireAdmin, (req, res) => {
+    const daysRaw = Number(req.query.days || 14);
+    const days = Number.isFinite(daysRaw) ? Math.min(30, Math.max(7, Math.round(daysRaw))) : 14;
+    res.json(getAdminAnalytics(days));
   });
 
   app.post('/api/admin/sync-catalog', requireAdmin, async (req, res) => {

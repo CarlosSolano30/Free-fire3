@@ -14,6 +14,7 @@ import {
   incrementMissionProgress,
   updateMissionProgress,
 } from './orchestrator.ts';
+import { sendDiscountAwardedEmail } from './emailNotifier.ts';
 import { computeDiscountedRedeemCoins, getUserVipStats, resolveUserPlayerTarget } from './vip.ts';
 
 const DAILY_COIN_CAP_FROM_GAMES = 80;
@@ -190,6 +191,11 @@ export async function spinDailyRoulette(userId: string, playerId?: string) {
     db.prepare(
       `INSERT INTO user_discounts (id, user_id, pct, used, created_at) VALUES (?, ?, ?, 0, ?)`
     ).run(ulid(), userId, prize.value, now);
+    void sendDiscountAwardedEmail({
+      userId,
+      discountPct: prize.value,
+      sourceLabel: 'Ruleta Diaria BooyahDrop',
+    });
   } else if (prize.type === 'diamonds') {
     const target = resolveUserPlayerTarget(userId, playerId);
     // Crea una orden real de canje si el usuario tiene ID de jugador

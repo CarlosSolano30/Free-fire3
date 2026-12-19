@@ -15,12 +15,15 @@ import {
   Gem,
   Gift,
   Globe,
+  Heart,
   History,
   LayoutGrid,
   List,
   Search,
   ShieldCheck,
+  ShoppingCart,
   Sparkles,
+  Tag,
   X,
   Zap,
 } from 'lucide-react';
@@ -33,7 +36,9 @@ import type {
 } from '../types';
 import { GENERATED_IMAGES } from '../styles/tokens';
 import { playTone } from '../utils/sound';
+import { useCart } from '../contexts/CartContext';
 import { useCurrency } from '../contexts/CurrencyContext';
+import { useFavorites } from '../contexts/FavoritesContext';
 import { useToast } from '../contexts/ToastContext';
 import { AccountSyncBanner } from './AccountSyncBanner';
 
@@ -113,7 +118,55 @@ export function CatalogHome({
   onGoOrdersLookup,
 }: CatalogHomeProps) {
   const { showToast } = useToast();
-  const { countries, selectedCountry, setCountryCode, formatProductPrice } = useCurrency();
+  const { addItem } = useCart();
+  const { isFavorite, toggleFavorite, favoritesCount } = useFavorites();
+  const { countries, selectedCountry, setCountryCode, formatProductPrice, estimateLocalFromCop, formatLocal } = useCurrency();
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [onlyOffers, setOnlyOffers] = useState(false);
+
+  const handleToggleFavorite = (e: React.MouseEvent, product: CatalogProduct) => {
+    e.stopPropagation();
+    const added = toggleFavorite(product.id);
+    playTone(added ? 'success' : 'click');
+    showToast({
+      title: added ? 'Guardado en favoritos' : 'Quitado de favoritos',
+      description: product.nombre,
+      variant: added ? 'success' : 'info',
+      durationMs: 2000,
+      dedupeKey: `fav-${product.id}`,
+    });
+  };
+
+  const offerCount = useMemo(
+    () =>
+      products.filter(
+        (p) => typeof p.previous_price_cop === 'number' && p.previous_price_cop > p.precio_venta_cop
+      ).length,
+    [products]
+  );
+
+  const visibleProducts = useMemo(() => {
+    return products.filter((p) => {
+      if (onlyFavorites && !isFavorite(p.id)) return false;
+      if (onlyOffers && !(typeof p.previous_price_cop === 'number' && p.previous_price_cop > p.precio_venta_cop)) {
+        return false;
+      }
+      return true;
+    });
+  }, [products, onlyFavorites, onlyOffers, isFavorite]);
+
+  const handleQuickAddCart = (e: React.MouseEvent, product: CatalogProduct) => {
+    e.stopPropagation();
+    addItem(product, { quantity: 1 });
+    playTone('success');
+    showToast({
+      title: 'Agregado al carrito',
+      description: product.nombre,
+      variant: 'success',
+      durationMs: 2200,
+      dedupeKey: `cart-${product.id}`,
+    });
+  };
   const [searchDraft, setSearchDraft] = useState(filters.q);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => {
     if (typeof window === 'undefined') return 'grid';
@@ -226,7 +279,7 @@ export function CatalogHome({
       }
     >();
 
-    for (const prod of products) {
+    for (const prod of visibleProducts) {
       const brandName = (prod.brand || (prod.product_type === 'gift_card' ? 'Tarjetas Digitales' : 'Otros Juegos')).trim();
       let existing = groupMap.get(brandName);
       if (!existing) {
@@ -257,7 +310,7 @@ export function CatalogHome({
       }
     }
     return groups;
-  }, [products, filters.sort]);
+  }, [visibleProducts, filters.sort]);
 
   const scrollToCatalog = () => {
     playTone('click');
@@ -272,7 +325,9 @@ export function CatalogHome({
     (filters.brand !== 'Todas' ? 1 : 0) +
     (filters.region !== 'Todas' ? 1 : 0) +
     (filters.q.trim() ? 1 : 0) +
-    (filters.sort !== 'recommended' ? 1 : 0);
+    (filters.sort !== 'recommended' ? 1 : 0) +
+    (onlyFavorites ? 1 : 0) +
+    (onlyOffers ? 1 : 0);
 
   const sortOptions: Array<{
     id: CatalogSortOption;
@@ -476,36 +531,47 @@ export function CatalogHome({
                   { id: 'game_topup', label: 'Juegos', count: facets?.counts.game_topup },
                   { id: 'gift_card', label: 'Tarjetas', count: facets?.counts.gift_card },
                 ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={filters.type === tab.id}
-                  onClick={() => {
-                    playTone('click');
-                    onChangeFilters({
-                      ...filters,
-                      type: tab.id,
-                      cardType: tab.id === 'game_topup' ? 'all' : filters.cardType,
-                      brand: 'Todas',
-                    });
-                    notifyFilter(`Categoría: ${tab.label}`);
-                  }}
-                  className={`min-h-[34px] inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    filters.type === tab.id
-                      ? 'bg-white dark:bg-blue-600 text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <span>{tab.label}</span>
-                  {typeof tab.count === 'number' && tab.count > 0 && (
-                    <span className="font-mono-num text-[10px] opacity-80">
-                      ({tab.count.toLocaleString('es-CO')})
-                    </span>
-                  )}
-                </button>
-              ))}
+              ).map((tab) => {
+                const isSelected = filters.type === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() => {
+                      playTone('click');
+                      onChangeFilters({
+                        ...filters,
+                        type: tab.id,
+                        cardType: tab.id === 'game_topup' ? 'all' : filters.cardType,
+                        brand: 'Todas',
+                      });
+                      notifyFilter(`Categoría: ${tab.label}`);
+                    }}
+                    className={`relative min-h-[34px] inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      isSelected
+                        ? 'text-slate-900 dark:text-white'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {isSelected && (
+                      <motion.span
+                        layoutId="catalog-category-tab-pill"
+                        transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-lg bg-white dark:bg-blue-600 shadow-sm"
+                      />
+                    )}
+                    <span className="relative z-10">{tab.label}</span>
+                    {typeof tab.count === 'number' && tab.count > 0 && (
+                      <span className="relative z-10 font-mono-num text-[10px] opacity-80">
+                        ({tab.count.toLocaleString('es-CO')})
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
             <div
@@ -518,28 +584,44 @@ export function CatalogHome({
                 aria-label="Vista en mini tarjetas"
                 aria-pressed={viewMode === 'grid'}
                 onClick={() => changeViewMode('grid')}
-                className={`min-h-[34px] inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 ${
+                className={`relative min-h-[34px] inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 ${
                   viewMode === 'grid'
-                    ? 'bg-white dark:bg-[#090B10] text-orange-600 dark:text-orange-400 shadow-sm'
+                    ? 'text-orange-600 dark:text-orange-400'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <span>Mini</span>
+                {viewMode === 'grid' && (
+                  <motion.span
+                    layoutId="catalog-view-mode-pill"
+                    transition={{ type: 'spring', stiffness: 480, damping: 34 }}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-lg bg-white dark:bg-[#090B10] shadow-sm"
+                  />
+                )}
+                <LayoutGrid className="relative z-10 h-3.5 w-3.5" />
+                <span className="relative z-10">Mini</span>
               </button>
               <button
                 type="button"
                 aria-label="Vista en lista compacta"
                 aria-pressed={viewMode === 'list'}
                 onClick={() => changeViewMode('list')}
-                className={`min-h-[34px] inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 ${
+                className={`relative min-h-[34px] inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 ${
                   viewMode === 'list'
-                    ? 'bg-white dark:bg-[#090B10] text-orange-600 dark:text-orange-400 shadow-sm'
+                    ? 'text-orange-600 dark:text-orange-400'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                <List className="h-3.5 w-3.5" />
-                <span>Lista</span>
+                {viewMode === 'list' && (
+                  <motion.span
+                    layoutId="catalog-view-mode-pill"
+                    transition={{ type: 'spring', stiffness: 480, damping: 34 }}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-lg bg-white dark:bg-[#090B10] shadow-sm"
+                  />
+                )}
+                <List className="relative z-10 h-3.5 w-3.5" />
+                <span className="relative z-10">Lista</span>
               </button>
             </div>
           </div>
@@ -799,51 +881,112 @@ export function CatalogHome({
                 )}
               </div>
 
-              {showAllBrands && availableBrands.length > 10 && (
-                <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] p-2.5 max-h-48 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-1.5">
-                  {availableBrands.map((b) => {
-                    const active = filters.brand.toLowerCase() === b.brand.toLowerCase();
-                    return (
-                      <button
-                        key={`dir-${b.brand}`}
-                        type="button"
-                        onClick={() => {
-                          playTone('click');
-                          const nextBrand = active ? 'Todas' : b.brand;
-                          onChangeFilters({ ...filters, brand: nextBrand });
-                          setShowAllBrands(false);
-                          notifyFilter(
-                            nextBrand === 'Todas' ? 'Mostrando todas las marcas' : `Juego/Marca: ${nextBrand}`
-                          );
-                        }}
-                        className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-left transition-colors ${
-                          active
-                            ? 'bg-orange-500 text-white font-semibold'
-                            : 'bg-white dark:bg-[#11151E] border border-slate-200/80 dark:border-white/[0.06] text-slate-700 dark:text-slate-300 hover:border-orange-500/50'
-                        }`}
-                      >
-                        <span className="truncate">{b.brand}</span>
-                        <span className="font-mono-num text-[10px] opacity-75 shrink-0">{b.count}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              <AnimatePresence initial={false}>
+                {showAllBrands && availableBrands.length > 10 && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -6, scale: 0.99 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -6, scale: 0.99 }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                    className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#090B10] p-2.5 max-h-48 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-1.5"
+                  >
+                    {availableBrands.map((b) => {
+                      const active = filters.brand.toLowerCase() === b.brand.toLowerCase();
+                      return (
+                        <motion.button
+                          key={`dir-${b.brand}`}
+                          type="button"
+                          whileHover={{ y: -1 }}
+                          whileTap={{ scale: 0.97 }}
+                          transition={{ type: 'spring', stiffness: 500, damping: 30 }}
+                          onClick={() => {
+                            playTone('click');
+                            const nextBrand = active ? 'Todas' : b.brand;
+                            onChangeFilters({ ...filters, brand: nextBrand });
+                            setShowAllBrands(false);
+                            notifyFilter(
+                              nextBrand === 'Todas' ? 'Mostrando todas las marcas' : `Juego/Marca: ${nextBrand}`
+                            );
+                          }}
+                          className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-left transition-colors ${
+                            active
+                              ? 'bg-orange-500 text-white font-semibold'
+                              : 'bg-white dark:bg-[#11151E] border border-slate-200/80 dark:border-white/[0.06] text-slate-700 dark:text-slate-300 hover:border-orange-500/50'
+                          }`}
+                        >
+                          <span className="truncate">{b.brand}</span>
+                          <span className="font-mono-num text-[10px] opacity-75 shrink-0">{b.count}</span>
+                        </motion.button>
+                      );
+                    })}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1.5 border-t border-slate-100 dark:border-white/[0.06]">
-            <span className="font-mono-num">
-              {products.length.toLocaleString('es-CO')} de {total.toLocaleString('es-CO')} productos ·{' '}
-              {groupedCatalog.length} {groupedCatalog.length === 1 ? 'juego/marca' : 'juegos/marcas'} ·{' '}
-              {activeSortLabel}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={onlyFavorites}
+                onClick={() => {
+                  playTone('click');
+                  setOnlyFavorites((v) => !v);
+                  notifyFilter(
+                    !onlyFavorites ? 'Mostrando tus favoritos' : 'Filtro de favoritos desactivado'
+                  );
+                }}
+                className={`min-h-[28px] inline-flex items-center gap-1 rounded-md border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                  onlyFavorites
+                    ? 'border-rose-500 bg-rose-500 text-white'
+                    : 'border-slate-200 dark:border-white/[0.12] bg-slate-50 dark:bg-[#171C28] text-slate-700 dark:text-slate-300 hover:border-rose-500/50 hover:text-rose-500'
+                }`}
+              >
+                <Heart className={`h-3 w-3 ${onlyFavorites ? 'fill-current' : ''}`} />
+                <span>Favoritos</span>
+                {favoritesCount > 0 && (
+                  <span className="font-mono-num text-[10px] opacity-85">{favoritesCount}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={onlyOffers}
+                onClick={() => {
+                  playTone('click');
+                  setOnlyOffers((v) => !v);
+                  notifyFilter(
+                    !onlyOffers ? 'Mostrando productos en oferta' : 'Filtro de ofertas desactivado'
+                  );
+                }}
+                className={`min-h-[28px] inline-flex items-center gap-1 rounded-md border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                  onlyOffers
+                    ? 'border-emerald-500 bg-emerald-500 text-white'
+                    : 'border-slate-200 dark:border-white/[0.12] bg-slate-50 dark:bg-[#171C28] text-slate-700 dark:text-slate-300 hover:border-emerald-500/50 hover:text-emerald-500'
+                }`}
+              >
+                <Tag className="h-3 w-3" />
+                <span>Ofertas</span>
+                {offerCount > 0 && (
+                  <span className="font-mono-num text-[10px] opacity-85">{offerCount}</span>
+                )}
+              </button>
+
+              <span className="font-mono-num">
+                {visibleProducts.length.toLocaleString('es-CO')} de {total.toLocaleString('es-CO')} productos ·{' '}
+                {groupedCatalog.length} {groupedCatalog.length === 1 ? 'juego/marca' : 'juegos/marcas'} ·{' '}
+                {activeSortLabel}
+              </span>
+            </div>
             {activeFilterCount > 0 && (
               <button
                 type="button"
                 onClick={() => {
                   playTone('click');
                   setSearchDraft('');
+                  setOnlyFavorites(false);
+                  setOnlyOffers(false);
                   onChangeFilters({
                     type: 'all',
                     cardType: 'all',
@@ -923,13 +1066,13 @@ export function CatalogHome({
           <AnimatePresence mode="wait">
             <motion.div
               key={`${viewMode}-${filters.type}-${filters.cardType}-${filters.brand}-${filters.region}-${filters.sort}-${filters.q}`}
-              initial={{ opacity: 0, y: 4 }}
+              initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.16 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
               className="space-y-4"
             >
-              {groupedCatalog.map((group) => {
+              {groupedCatalog.map((group, groupIdx) => {
                 const isGroupGiftCard = group.productType === 'gift_card';
                 const isGroupFreeFire = group.brand.toLowerCase() === 'free fire';
                 const focusedOnThisBrand =
@@ -961,9 +1104,16 @@ export function CatalogHome({
                   filters.region === 'Todas' && regionBuckets.length > 1;
 
                 return (
-                  <section
+                  <motion.section
                     key={group.brand}
                     aria-label={`${group.brand} por región`}
+                    initial={{ opacity: 0, y: 12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{
+                      duration: 0.28,
+                      delay: Math.min(groupIdx * 0.045, 0.18),
+                      ease: [0.22, 1, 0.36, 1],
+                    }}
                     className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-3 space-y-2.5"
                   >
                     {/* Cabecera compacta por Juego / Marca + Regiones disponibles */}
@@ -1068,7 +1218,7 @@ export function CatalogHome({
 
                           {viewMode === 'list' ? (
                             <div className="divide-y divide-slate-100 dark:divide-white/[0.05]">
-                              {bucket.items.map((product) => {
+                              {bucket.items.map((product, itemIdx) => {
                                 const isGiftCard =
                                   product.product_type === 'gift_card' ||
                                   product.image_key === 'giftcard';
@@ -1079,16 +1229,28 @@ export function CatalogHome({
                                     ? GENERATED_IMAGES.packBooyah
                                     : GENERATED_IMAGES.packDiamonds;
                                 return (
-                                  <article
+                                  <motion.article
                                     key={product.id}
+                                    initial={{ opacity: 0, x: -6 }}
+                                    animate={{ opacity: 1, x: 0 }}
+                                    whileHover={{ x: 3 }}
+                                    whileTap={{ scale: 0.99 }}
+                                    transition={{
+                                      opacity: {
+                                        duration: 0.2,
+                                        delay: Math.min(itemIdx * 0.02, 0.14),
+                                      },
+                                      x: { type: 'spring', stiffness: 420, damping: 30 },
+                                      scale: { type: 'spring', stiffness: 500, damping: 32 },
+                                    }}
                                     onClick={() => {
                                       playTone('click');
                                       onSelectProduct(product);
                                     }}
-                                    className="group cursor-pointer flex items-center justify-between gap-2 py-1.5 px-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors"
+                                    className="group cursor-pointer flex items-center justify-between gap-2 py-1.5 px-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-white/[0.04] transition-colors"
                                   >
                                     <div className="flex items-center gap-2 min-w-0 flex-1">
-                                      <div className="h-7 w-7 rounded-md bg-[#0E121A] overflow-hidden shrink-0">
+                                      <div className="h-7 w-7 rounded-md bg-[#0E121A] overflow-hidden shrink-0 transition-transform duration-200 ease-out group-hover:scale-110">
                                         {isGiftCard || !isFreeFire ? (
                                           <div
                                             className={`h-full w-full flex items-center justify-center bg-gradient-to-br ${brandArtworkGradient(
@@ -1142,12 +1304,48 @@ export function CatalogHome({
                                       </div>
                                     </div>
 
-                                    <div className="flex items-center gap-2 shrink-0">
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      {typeof product.previous_price_cop === 'number' &&
+                                        product.previous_price_cop > product.precio_venta_cop && (
+                                          <div className="hidden sm:flex items-center gap-1">
+                                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold font-mono-num text-emerald-600 dark:text-emerald-400">
+                                              -{Math.max(1, Math.round(((product.previous_price_cop - product.precio_venta_cop) / product.previous_price_cop) * 100))}%
+                                            </span>
+                                            <span className="font-mono-num text-[10px] line-through text-slate-400">
+                                              {formatLocal(estimateLocalFromCop(product.previous_price_cop).amountLocal, selectedCountry.currency)}
+                                            </span>
+                                          </div>
+                                        )}
                                       <span className="font-mono-num text-xs font-extrabold text-slate-950 dark:text-white tabular-nums">
                                         {formatProductPrice(product)}
                                       </span>
                                       <button
                                         type="button"
+                                        title={isFavorite(product.id) ? 'Quitar de favoritos' : 'Guardar en favoritos'}
+                                        aria-label={isFavorite(product.id) ? `Quitar ${product.nombre} de favoritos` : `Guardar ${product.nombre} en favoritos`}
+                                        onClick={(e) => handleToggleFavorite(e, product)}
+                                        className={`min-h-[28px] min-w-[28px] inline-flex items-center justify-center rounded-md border transition-colors shrink-0 ${
+                                          isFavorite(product.id)
+                                            ? 'border-rose-500/50 bg-rose-500/10 text-rose-500'
+                                            : 'border-slate-200 dark:border-white/[0.12] bg-white dark:bg-[#11151E] text-slate-500 dark:text-slate-300 hover:border-rose-500/60 hover:text-rose-500'
+                                        }`}
+                                      >
+                                        <Heart className={`h-3.5 w-3.5 ${isFavorite(product.id) ? 'fill-current' : ''}`} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        title="Agregar al carrito"
+                                        aria-label={`Agregar ${product.nombre} al carrito`}
+                                        onClick={(e) => handleQuickAddCart(e, product)}
+                                        className="min-h-[28px] min-w-[28px] inline-flex items-center justify-center rounded-md border border-slate-200 dark:border-white/[0.12] bg-white dark:bg-[#11151E] text-slate-600 dark:text-slate-300 hover:border-orange-500 hover:text-orange-500 transition-colors shrink-0"
+                                      >
+                                        <ShoppingCart className="h-3.5 w-3.5" />
+                                      </button>
+                                      <motion.button
+                                        type="button"
+                                        whileHover={{ scale: 1.04 }}
+                                        whileTap={{ scale: 0.95 }}
+                                        transition={{ type: 'spring', stiffness: 520, damping: 28 }}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           playTone('click');
@@ -1156,15 +1354,15 @@ export function CatalogHome({
                                         className="min-h-[28px] inline-flex items-center gap-1 rounded-md bg-orange-500 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-orange-600 transition-colors whitespace-nowrap shrink-0"
                                       >
                                         <span>{isGiftCard ? 'Comprar' : 'Recargar'}</span>
-                                      </button>
+                                      </motion.button>
                                     </div>
-                                  </article>
+                                  </motion.article>
                                 );
                               })}
                             </div>
                           ) : (
                             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2">
-                              {bucket.items.map((product) => {
+                              {bucket.items.map((product, itemIdx) => {
                                 const isGiftCard =
                                   product.product_type === 'gift_card' ||
                                   product.image_key === 'giftcard';
@@ -1175,18 +1373,31 @@ export function CatalogHome({
                                     ? GENERATED_IMAGES.packBooyah
                                     : GENERATED_IMAGES.packDiamonds;
                                 return (
-                                  <button
+                                  <motion.button
                                     key={product.id}
                                     type="button"
+                                    initial={{ opacity: 0, y: 10, scale: 0.97 }}
+                                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                                    whileHover={{ y: -3, scale: 1.018 }}
+                                    whileTap={{ scale: 0.97 }}
+                                    transition={{
+                                      opacity: {
+                                        duration: 0.22,
+                                        delay: Math.min(itemIdx * 0.022, 0.16),
+                                        ease: [0.22, 1, 0.36, 1],
+                                      },
+                                      y: { type: 'spring', stiffness: 420, damping: 28 },
+                                      scale: { type: 'spring', stiffness: 460, damping: 28 },
+                                    }}
                                     onClick={() => {
                                       playTone('click');
                                       onSelectProduct(product);
                                     }}
-                                    className="group text-left flex flex-col justify-between rounded-lg border border-slate-200/90 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#0B0E16] p-2 hover:border-orange-500/60 hover:bg-white dark:hover:bg-[#141925] active:scale-[0.98] transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500"
+                                    className="group text-left flex flex-col justify-between rounded-lg border border-slate-200/90 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#0B0E16] p-2 hover:border-orange-500/65 hover:bg-white dark:hover:bg-[#141925] hover:shadow-md hover:shadow-orange-500/10 dark:hover:shadow-black/35 transition-[background-color,border-color,box-shadow] duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500"
                                   >
                                     <div className="space-y-1.5">
                                       <div className="flex items-center gap-1.5">
-                                        <div className="h-6 w-6 rounded-md bg-[#0E121A] overflow-hidden shrink-0">
+                                        <div className="h-6 w-6 rounded-md bg-[#0E121A] overflow-hidden shrink-0 transition-transform duration-200 ease-out group-hover:scale-110">
                                           {isGiftCard || !isFreeFire ? (
                                             <div
                                               className={`h-full w-full flex items-center justify-center bg-gradient-to-br ${brandArtworkGradient(
@@ -1220,7 +1431,7 @@ export function CatalogHome({
                                           )}
                                         </div>
 
-                                        <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate leading-tight">
+                                        <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate leading-tight flex-1">
                                           <span className="font-medium text-blue-600 dark:text-blue-400">
                                             {product.region}
                                           </span>
@@ -1230,6 +1441,26 @@ export function CatalogHome({
                                             ? ' · PIN'
                                             : ''}
                                         </p>
+                                        <span
+                                          role="button"
+                                          tabIndex={0}
+                                          title={isFavorite(product.id) ? 'Quitar de favoritos' : 'Guardar en favoritos'}
+                                          aria-label={isFavorite(product.id) ? `Quitar ${product.nombre} de favoritos` : `Guardar ${product.nombre} en favoritos`}
+                                          onClick={(e) => handleToggleFavorite(e, product)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter' || e.key === ' ') {
+                                              e.preventDefault();
+                                              handleToggleFavorite(e as unknown as React.MouseEvent, product);
+                                            }
+                                          }}
+                                          className={`inline-flex h-5 w-5 items-center justify-center rounded transition-colors shrink-0 ${
+                                            isFavorite(product.id)
+                                              ? 'text-rose-500'
+                                              : 'text-slate-400 hover:text-rose-500'
+                                          }`}
+                                        >
+                                          <Heart className={`h-3 w-3 ${isFavorite(product.id) ? 'fill-current' : ''}`} />
+                                        </span>
                                       </div>
 
                                       <h4 className="text-[11px] font-semibold leading-tight text-slate-950 dark:text-white group-hover:text-orange-500 transition-colors line-clamp-2 min-h-[1.75rem]">
@@ -1237,15 +1468,45 @@ export function CatalogHome({
                                       </h4>
                                     </div>
 
+                                    {typeof product.previous_price_cop === 'number' &&
+                                      product.previous_price_cop > product.precio_venta_cop && (
+                                        <div className="mt-1 flex items-center gap-1">
+                                          <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] font-bold font-mono-num text-emerald-600 dark:text-emerald-400">
+                                            -{Math.max(1, Math.round(((product.previous_price_cop - product.precio_venta_cop) / product.previous_price_cop) * 100))}%
+                                          </span>
+                                          <span className="font-mono-num text-[9px] line-through text-slate-400 truncate">
+                                            {formatLocal(estimateLocalFromCop(product.previous_price_cop).amountLocal, selectedCountry.currency)}
+                                          </span>
+                                        </div>
+                                      )}
+
                                     <div className="mt-1.5 pt-1.5 border-t border-slate-200/70 dark:border-white/[0.06] flex items-center justify-between gap-1">
                                       <span className="font-mono-num text-xs font-extrabold text-slate-950 dark:text-white tabular-nums truncate">
                                         {formatProductPrice(product)}
                                       </span>
-                                      <span className="rounded bg-orange-500/12 px-1.5 py-0.5 text-[10px] font-bold text-orange-600 dark:text-orange-400 group-hover:bg-orange-500 group-hover:text-white transition-colors whitespace-nowrap shrink-0">
-                                        {isGiftCard ? 'Comprar' : 'Recargar'}
-                                      </span>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <span
+                                          role="button"
+                                          tabIndex={0}
+                                          title="Agregar al carrito"
+                                          aria-label={`Agregar ${product.nombre} al carrito`}
+                                          onClick={(e) => handleQuickAddCart(e, product)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter' || e.key === ' ') {
+                                              e.preventDefault();
+                                              handleQuickAddCart(e as unknown as React.MouseEvent, product);
+                                            }
+                                          }}
+                                          className="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-200 dark:border-white/[0.12] text-slate-500 dark:text-slate-300 hover:border-orange-500 hover:text-orange-500 hover:bg-orange-500/10 transition-colors"
+                                        >
+                                          <ShoppingCart className="h-3 w-3" />
+                                        </span>
+                                        <span className="rounded bg-orange-500/12 px-1.5 py-0.5 text-[10px] font-bold text-orange-600 dark:text-orange-400 group-hover:bg-orange-500 group-hover:text-white transition-colors duration-200 whitespace-nowrap shrink-0">
+                                          {isGiftCard ? 'Comprar' : 'Recargar'}
+                                        </span>
+                                      </div>
                                     </div>
-                                  </button>
+                                  </motion.button>
                                 );
                               })}
                             </div>
@@ -1253,7 +1514,7 @@ export function CatalogHome({
                         </div>
                       ))}
                     </div>
-                  </section>
+                  </motion.section>
                 );
               })}
             </motion.div>

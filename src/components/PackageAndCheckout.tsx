@@ -16,12 +16,16 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  ShoppingCart,
+  Tag,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   BinanceSessionPayload,
   CardCheckoutPayload,
   CatalogProduct,
+  CouponValidationResult,
   OrderDetail,
   ProofAnalysisResult,
   VipSummaryLite,
@@ -30,8 +34,16 @@ import { apiFetch, formatCop, formatOrderAmount } from '../utils/api';
 import { buildPaymentProofSummary, copyToClipboard } from '../utils/clipboard';
 import { playRechargeSuccessSound, playTone } from '../utils/sound';
 import { useAuth } from '../contexts/AuthContext';
+import { useCart } from '../contexts/CartContext';
 import { useCurrency } from '../contexts/CurrencyContext';
 import { useToast } from '../contexts/ToastContext';
+import {
+  PlayerIdErrorBanner,
+  PlayerIdInputAdornment,
+  PlayerIdLoadingCard,
+  PlayerIdVerifiedCheck,
+  VerifyIdButtonLabel,
+} from './PlayerIdStatusMotion';
 
 function formatTargetFieldLabel(key: string): string {
   switch (key.toLowerCase()) {
@@ -72,6 +84,8 @@ interface PackageDetailProps {
 
 export function PackageDetailView({ product, onBack, onContinueToCheckout }: PackageDetailProps) {
   const { isAuthenticated, profile, saveFavoritePlayer } = useAuth();
+  const { addItem, openCart } = useCart();
+  const { showToast } = useToast();
   const { selectedCountry, formatProductPrice } = useCurrency();
   const requiresTarget = (product.requires_target ?? 1) === 1;
   const isGiftCard = product.product_type === 'gift_card' || !requiresTarget;
@@ -358,12 +372,32 @@ export function PackageDetailView({ product, onBack, onContinueToCheckout }: Pac
                 />
               </div>
 
-              <button
-                type="submit"
-                className="w-full min-h-[48px] rounded-xl bg-orange-500 px-6 py-3 text-sm font-semibold text-white hover:bg-orange-600 active:scale-[0.99] transition-all"
-              >
-                Continuar al método de pago
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="submit"
+                  className="flex-1 min-h-[48px] rounded-xl bg-orange-500 px-6 py-3 text-sm font-semibold text-white hover:bg-orange-600 active:scale-[0.99] transition-all"
+                >
+                  Continuar al método de pago
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const safeNick = recipientLabel.trim().slice(0, 64) || 'Comprador Digital';
+                    addItem(product, {
+                      quantity: 1,
+                      playerId: profile?.favoritePlayerId || 'GIFTCARD',
+                      nickVerificado: safeNick,
+                    });
+                    playTone('success');
+                    showToast({ title: 'Agregado al carrito', description: product.nombre, variant: 'success' });
+                    openCart();
+                  }}
+                  className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-white/[0.14] px-4 py-3 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-orange-500 hover:text-orange-500 transition-colors whitespace-nowrap"
+                >
+                  <ShoppingCart className="h-4 w-4" />
+                  Agregar al carrito
+                </button>
+              </div>
             </form>
           ) : !isFreeFire ? (
             <form onSubmit={handleContinueOtherGame} className="space-y-5">
@@ -409,33 +443,38 @@ export function PackageDetailView({ product, onBack, onContinueToCheckout }: Pac
                 ))}
               </div>
 
-              {otherGameVerifying && (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Buscando nombre de jugador en {product.brand || 'el juego'}...
-                </p>
-              )}
+              <AnimatePresence mode="wait" initial={false}>
+                {otherGameVerifying && !otherGameNick && (
+                  <PlayerIdLoadingCard
+                    key="other-loading"
+                    compact
+                    label={`Buscando nombre de jugador en ${product.brand || 'el juego'}...`}
+                  />
+                )}
 
-              {otherGameNick && (
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 space-y-0.5">
-                  <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                    <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    Jugador encontrado
-                  </p>
-                  <p className="font-display text-lg font-bold text-slate-950 dark:text-white break-all">
-                    {otherGameNick}
-                  </p>
-                </div>
-              )}
+                {!otherGameVerifying && otherGameNick && (
+                  <motion.div
+                    key={`other-verified-${otherGameNick}`}
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -6, scale: 0.98 }}
+                    transition={{ type: 'spring', stiffness: 380, damping: 28 }}
+                    className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 space-y-0.5"
+                  >
+                    <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                      <PlayerIdVerifiedCheck />
+                      Jugador encontrado
+                    </p>
+                    <p className="font-display text-lg font-bold text-slate-950 dark:text-white break-all">
+                      {otherGameNick}
+                    </p>
+                  </motion.div>
+                )}
 
-              {errorMsg && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-600 dark:text-red-300 flex items-start gap-2.5"
-                >
-                  <ShieldAlert className="h-5 w-5 shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
-                </div>
-              )}
+                {!otherGameVerifying && errorMsg && (
+                  <PlayerIdErrorBanner key={`other-err-${errorMsg}`} message={errorMsg} />
+                )}
+              </AnimatePresence>
 
               <button
                 type="submit"
@@ -464,117 +503,179 @@ export function PackageDetailView({ product, onBack, onContinueToCheckout }: Pac
                     ID de Jugador (solo números)
                   </label>
                   <div className="flex flex-col sm:flex-row gap-3">
-                    <input
-                      id="ff-player-id"
-                      type="text"
-                      inputMode="numeric"
-                      placeholder="Pega tu ID aquí (ej: 2379867405)"
-                      value={playerId}
-                      onChange={(e) => {
-                        const cleaned = e.target.value.replace(/\D+/g, '').slice(0, 16);
-                        setPlayerId(cleaned);
-                        if (cleaned !== lastAutoLookupIdRef.current) {
-                          setVerifiedNick(null);
-                          setLookupMessage(null);
-                          lastAutoLookupIdRef.current = '';
-                        }
-                      }}
-                      onPaste={(e) => {
-                        const pasted = e.clipboardData.getData('text').replace(/\D+/g, '').slice(0, 16);
-                        if (pasted.length >= 5) {
-                          e.preventDefault();
-                          setPlayerId(pasted);
-                          void executeFreeFireLookup(pasted, { silentInvalid: false, force: true });
-                        }
-                      }}
-                      className="min-h-[48px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-4 text-base font-mono-num text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
-                    />
-                    <button
+                    <div className="relative flex-1">
+                      <input
+                        id="ff-player-id"
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="Pega tu ID aquí (ej: 2379867405)"
+                        value={playerId}
+                        onChange={(e) => {
+                          const cleaned = e.target.value.replace(/\D+/g, '').slice(0, 16);
+                          setPlayerId(cleaned);
+                          if (cleaned !== lastAutoLookupIdRef.current) {
+                            setVerifiedNick(null);
+                            setLookupMessage(null);
+                            setErrorMsg(null);
+                            lastAutoLookupIdRef.current = '';
+                          }
+                        }}
+                        onPaste={(e) => {
+                          const pasted = e.clipboardData.getData('text').replace(/\D+/g, '').slice(0, 16);
+                          if (pasted.length >= 5) {
+                            e.preventDefault();
+                            setPlayerId(pasted);
+                            void executeFreeFireLookup(pasted, { silentInvalid: false, force: true });
+                          }
+                        }}
+                        className={`min-h-[48px] w-full rounded-xl border bg-slate-50 dark:bg-[#090B10] pl-4 pr-10 text-base font-mono-num text-slate-900 dark:text-white transition-colors focus:outline-none ${
+                          verifying
+                            ? 'border-blue-500/70 ring-2 ring-blue-500/15'
+                            : verifiedNick
+                            ? 'border-emerald-500/60 ring-2 ring-emerald-500/15'
+                            : errorMsg
+                            ? 'border-red-500/60 ring-2 ring-red-500/15'
+                            : 'border-slate-300 dark:border-white/[0.14] focus:border-blue-500'
+                        }`}
+                      />
+                      <PlayerIdInputAdornment
+                        verifying={verifying}
+                        verified={Boolean(verifiedNick)}
+                        hasError={Boolean(errorMsg)}
+                      />
+                    </div>
+                    <motion.button
                       type="submit"
                       disabled={verifying}
-                      className="min-h-[48px] rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                      whileHover={verifying ? undefined : { scale: 1.015 }}
+                      whileTap={verifying ? undefined : { scale: 0.97 }}
+                      transition={{ type: 'spring', stiffness: 460, damping: 28 }}
+                      className={`min-h-[48px] min-w-[144px] rounded-xl px-6 py-3 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-80 ${
+                        verifiedNick && !verifying
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-blue-600 hover:bg-blue-700'
+                      }`}
                     >
-                      {verifying ? 'Buscando nombre...' : 'Verificar ID'}
-                    </button>
+                      <VerifyIdButtonLabel
+                        verifying={verifying}
+                        verified={Boolean(verifiedNick)}
+                        idleLabel="Verificar ID"
+                        loadingLabel="Buscando..."
+                        verifiedLabel="Verificado"
+                      />
+                    </motion.button>
                   </div>
                 </div>
               </form>
 
-              {verifying && !verifiedNick && (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Consultando el nombre del jugador para este ID...
-                </p>
-              )}
+              <AnimatePresence mode="wait" initial={false}>
+                {verifying && (
+                  <PlayerIdLoadingCard
+                    key="ff-loading"
+                    label="Consultando el nombre del jugador para este ID..."
+                  />
+                )}
 
-              {errorMsg && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-600 dark:text-red-300 flex items-start gap-2.5"
-                >
-                  <ShieldAlert className="h-5 w-5 shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
-                </div>
-              )}
+                {!verifying && errorMsg && (
+                  <PlayerIdErrorBanner key={`ff-err-${errorMsg}`} message={errorMsg} />
+                )}
 
-              {verifiedNick && (
-                <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-5 space-y-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                    <CheckCircle2 className="h-4 w-4" />
-                    <span>
-                      {nickLookupMode === 'manual'
-                        ? 'ID confirmado para entrega directa LATAM'
-                        : 'Nombre del jugador encontrado'}
-                    </span>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-600 dark:text-slate-400">
-                      {nickLookupMode === 'manual'
-                        ? 'Nombre de referencia (editable)'
-                        : 'Nombre en el juego'}
-                    </p>
-                    {nickLookupMode === 'manual' ? (
-                      <>
-                        <input
-                          type="text"
-                          maxLength={48}
-                          value={verifiedNick}
-                          onChange={(e) => setVerifiedNick(e.target.value)}
-                          className="mt-1 min-h-[42px] w-full rounded-xl border border-emerald-500/35 bg-white/80 dark:bg-[#090B10] px-3 text-base font-bold text-slate-950 dark:text-white focus:border-emerald-500 focus:outline-none"
-                        />
-                        {lookupMessage && (
-                          <p className="mt-1.5 text-[11px] text-slate-600 dark:text-slate-400">
-                            {lookupMessage}
-                          </p>
-                        )}
-                      </>
-                    ) : (
-                      <p className="font-display text-3xl font-extrabold text-slate-950 dark:text-white mt-0.5 break-all">
-                        {verifiedNick}
-                      </p>
-                    )}
-                    <p className="text-xs font-mono-num text-slate-600 dark:text-slate-400 mt-1">
-                      ID: {playerId.trim()}
-                      {isAuthenticated ? ' · Guardado en tu cuenta' : ''}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      playTone('click');
-                      const clean = playerId.trim();
-                      onContinueToCheckout(
-                        clean,
-                        verifiedNick.trim() || `Jugador #${clean.slice(-4)}`,
-                        { player_id: clean }
-                      );
-                    }}
-                    className="w-full min-h-[48px] rounded-xl bg-orange-500 px-6 py-3 text-sm font-semibold text-white hover:bg-orange-600 active:scale-[0.99] transition-all"
+                {!verifying && verifiedNick && (
+                  <motion.div
+                    key={`ff-verified-${playerId.trim()}-${nickLookupMode}`}
+                    initial={{ opacity: 0, y: 12, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -8, scale: 0.98 }}
+                    transition={{ type: 'spring', stiffness: 360, damping: 28 }}
+                    className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-5 space-y-4"
                   >
-                    Confirmar y continuar al pago
-                  </button>
-                </div>
-              )}
+                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                      <PlayerIdVerifiedCheck />
+                      <span>
+                        {nickLookupMode === 'manual'
+                          ? 'ID confirmado para entrega directa LATAM'
+                          : 'Nombre del jugador encontrado'}
+                      </span>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-600 dark:text-slate-400">
+                        {nickLookupMode === 'manual'
+                          ? 'Nombre de referencia (editable)'
+                          : 'Nombre en el juego'}
+                      </p>
+                      {nickLookupMode === 'manual' ? (
+                        <>
+                          <input
+                            type="text"
+                            maxLength={48}
+                            value={verifiedNick}
+                            onChange={(e) => setVerifiedNick(e.target.value)}
+                            className="mt-1 min-h-[42px] w-full rounded-xl border border-emerald-500/35 bg-white/80 dark:bg-[#090B10] px-3 text-base font-bold text-slate-950 dark:text-white focus:border-emerald-500 focus:outline-none"
+                          />
+                          {lookupMessage && (
+                            <p className="mt-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+                              {lookupMessage}
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <motion.p
+                          initial={{ opacity: 0, x: -6 }}
+                          animate={{ opacity: 1, x: 0 }}
+                          transition={{ delay: 0.05, duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                          className="font-display text-3xl font-extrabold text-slate-950 dark:text-white mt-0.5 break-all"
+                        >
+                          {verifiedNick}
+                        </motion.p>
+                      )}
+                      <p className="text-xs font-mono-num text-slate-600 dark:text-slate-400 mt-1">
+                        ID: {playerId.trim()}
+                        {isAuthenticated ? ' · Guardado en tu cuenta' : ''}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.012, y: -1 }}
+                        whileTap={{ scale: 0.98 }}
+                        transition={{ type: 'spring', stiffness: 450, damping: 28 }}
+                        onClick={() => {
+                          playTone('click');
+                          const clean = playerId.trim();
+                          onContinueToCheckout(
+                            clean,
+                            verifiedNick.trim() || `Jugador #${clean.slice(-4)}`,
+                            { player_id: clean }
+                          );
+                        }}
+                        className="flex-1 min-h-[48px] rounded-xl bg-orange-500 px-6 py-3 text-sm font-semibold text-white hover:bg-orange-600 transition-colors"
+                      >
+                        Confirmar y continuar al pago
+                      </motion.button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = playerId.trim();
+                          addItem(product, {
+                            quantity: 1,
+                            playerId: clean,
+                            nickVerificado: verifiedNick.trim() || `Jugador #${clean.slice(-4)}`,
+                            targetPayload: { player_id: clean },
+                          });
+                          playTone('success');
+                          showToast({ title: 'Agregado al carrito', description: product.nombre, variant: 'success' });
+                          openCart();
+                        }}
+                        className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-white/70 dark:bg-[#090B10]/70 px-4 py-3 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 transition-colors whitespace-nowrap"
+                      >
+                        <ShoppingCart className="h-4 w-4" />
+                        Al carrito
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </>
           )}
         </div>
@@ -631,6 +732,10 @@ export function CheckoutView({
     profile?.hasRealEmail && profile.email ? profile.email : ''
   );
   const [applyDiscount, setApplyDiscount] = useState(activeDiscountPct > 0);
+  const [couponDraft, setCouponDraft] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<CouponValidationResult | null>(null);
+  const [validatingCoupon, setValidatingCoupon] = useState(false);
+  const [couponError, setCouponError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -650,10 +755,25 @@ export function CheckoutView({
   const rouletteDiscountPct = applyDiscount && activeDiscountPct > 0 ? activeDiscountPct : 0;
   const combinedDiscountPct = Math.min(12, vipDiscountPct + rouletteDiscountPct);
 
-  const finalCop =
+  const subtotalCop =
     combinedDiscountPct > 0
       ? Math.max(1000, Math.round((product.precio_venta_cop * (1 - combinedDiscountPct / 100)) / 100) * 100)
       : product.precio_venta_cop;
+
+  const couponDiscountCop = (() => {
+    if (!appliedCoupon?.valid) return 0;
+    const cap = Math.max(0, Math.min(subtotalCop - 1000, Math.round((subtotalCop * 0.5) / 100) * 100));
+    if (appliedCoupon.discountType === 'pct') {
+      const pct = Math.min(50, Math.max(1, Number(appliedCoupon.discountValue) || 0));
+      const raw = Math.round((subtotalCop * pct) / 100 / 100) * 100;
+      return Math.max(0, Math.min(raw, cap));
+    }
+    const fixed = Math.max(100, Math.round((Number(appliedCoupon.discountValue) || 0) / 100) * 100);
+    return Math.max(0, Math.min(fixed, cap));
+  })();
+
+  const finalCop = Math.max(1000, subtotalCop - couponDiscountCop);
+  const effectiveRatio = product.precio_venta_cop > 0 ? finalCop / product.precio_venta_cop : 1;
 
   const baseLocalAmount =
     typeof product.precio_local === 'number' &&
@@ -665,11 +785,11 @@ export function CheckoutView({
   const finalLocalAmount =
     selectedCountry.currency === 'COP'
       ? finalCop
-      : combinedDiscountPct > 0
+      : effectiveRatio < 0.9999
       ? Math.max(
           step,
           Number(
-            (Math.ceil((baseLocalAmount * (1 - combinedDiscountPct / 100)) / step) * step).toFixed(
+            (Math.ceil((baseLocalAmount * effectiveRatio) / step) * step).toFixed(
               selectedCountry.decimals
             )
           )
@@ -681,8 +801,32 @@ export function CheckoutView({
       ? product.precio_usdt
       : estimateLocalFromCop(product.precio_venta_cop).amountUsdt;
   const finalUsdt = Number(
-    Math.max(0.1, combinedDiscountPct > 0 ? baseUsdt * (1 - combinedDiscountPct / 100) : baseUsdt).toFixed(2)
+    Math.max(0.1, effectiveRatio < 0.9999 ? baseUsdt * effectiveRatio : baseUsdt).toFixed(2)
   );
+
+  const handleApplyCoupon = async () => {
+    const clean = couponDraft.trim().toUpperCase();
+    if (!clean) {
+      setCouponError('Ingresa un código de cupón.');
+      return;
+    }
+    setCouponError(null);
+    setValidatingCoupon(true);
+    const { ok, data } = await apiFetch<CouponValidationResult>('/api/coupons/validate', {
+      method: 'POST',
+      body: JSON.stringify({ code: clean, amountCop: subtotalCop }),
+    });
+    setValidatingCoupon(false);
+    if (!ok || !data.valid) {
+      setAppliedCoupon(null);
+      setCouponError(data.error || 'Cupón inválido o vencido.');
+      playTone('error');
+      return;
+    }
+    setAppliedCoupon(data);
+    setCouponDraft(data.code || clean);
+    playTone('success');
+  };
 
   const displayTotalLabel =
     selectedMethod === 'breb_manual'
@@ -726,6 +870,7 @@ export function CheckoutView({
         targetPayload,
         metodoPago: selectedMethod,
         applyDiscount,
+        couponCode: appliedCoupon?.valid ? appliedCoupon.code : undefined,
         currency: selectedMethod === 'breb_manual' ? 'COP' : selectedCountry.currency,
         countryCode: selectedMethod === 'breb_manual' ? 'CO' : selectedCountry.code,
         customerEmail: trimmedEmail || undefined,
@@ -916,6 +1061,55 @@ export function CheckoutView({
             </label>
           )}
 
+          {/* Cupón promocional */}
+          <div className="space-y-2 rounded-xl border border-slate-200 dark:border-white/[0.1] bg-slate-50/60 dark:bg-[#0D1119] p-3.5">
+            <label htmlFor="checkout-coupon" className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+              <Tag className="h-3.5 w-3.5 text-orange-500" />
+              <span>¿Tienes un código de cupón?</span>
+            </label>
+            {appliedCoupon?.valid ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
+                <span className="font-mono-num font-bold text-emerald-700 dark:text-emerald-300">
+                  {appliedCoupon.code} · {appliedCoupon.summary} (-{formatCop(couponDiscountCop)})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppliedCoupon(null);
+                    setCouponError(null);
+                  }}
+                  aria-label="Quitar cupón"
+                  className="text-emerald-700 dark:text-emerald-300 hover:text-red-500"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <input
+                  id="checkout-coupon"
+                  type="text"
+                  value={couponDraft}
+                  onChange={(e) => {
+                    setCouponDraft(e.target.value.toUpperCase());
+                    setCouponError(null);
+                  }}
+                  placeholder="Ej: BOOYAH10"
+                  className="min-h-[40px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-white dark:bg-[#090B10] px-3 font-mono-num text-xs uppercase focus:border-orange-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={validatingCoupon}
+                  onClick={() => void handleApplyCoupon()}
+                  className="min-h-[40px] rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 px-4 text-xs font-semibold hover:opacity-90 disabled:opacity-60 transition-opacity"
+                >
+                  {validatingCoupon ? 'Validando...' : 'Aplicar'}
+                </button>
+              </div>
+            )}
+            {couponError && <p className="text-[11px] font-medium text-red-500">{couponError}</p>}
+          </div>
+
           {selectedMethod === 'card_checkout' && !paymentMethods.card.enabled && (
             <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300">
               Aún falta configurar Stripe, Wompi o Mercado Pago en el Panel Admin para habilitar cobros con tarjeta.
@@ -1004,6 +1198,12 @@ export function CheckoutView({
                 <span className="font-mono-num text-xs text-emerald-600 dark:text-emerald-400 truncate max-w-[180px]">
                   {customerEmail.trim()}
                 </span>
+              </div>
+            )}
+            {couponDiscountCop > 0 && appliedCoupon?.valid && (
+              <div className="flex justify-between gap-2 text-emerald-600 dark:text-emerald-400">
+                <span>Cupón {appliedCoupon.code}</span>
+                <span className="font-mono-num font-semibold">-{formatCop(couponDiscountCop)}</span>
               </div>
             )}
           </div>

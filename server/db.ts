@@ -443,6 +443,38 @@ export function initDatabase() {
       favorite_nick TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS email_preferences (
+      user_id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      marketing_opt_in INTEGER NOT NULL DEFAULT 1,
+      discounts_opt_in INTEGER NOT NULL DEFAULT 1,
+      news_opt_in INTEGER NOT NULL DEFAULT 1,
+      welcome_opt_in INTEGER NOT NULL DEFAULT 1,
+      unsubscribe_token TEXT NOT NULL UNIQUE,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_email_preferences_email ON email_preferences(LOWER(email));
+
+    CREATE TABLE IF NOT EXISTS email_campaigns (
+      id TEXT PRIMARY KEY,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      cta_label TEXT,
+      cta_url TEXT,
+      discount_code TEXT,
+      discount_pct INTEGER,
+      recipients_count INTEGER NOT NULL DEFAULT 0,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_email_campaigns_created ON email_campaigns(created_at DESC);
   `);
 
   const now = new Date().toISOString();
@@ -514,6 +546,7 @@ export function initDatabase() {
     `ALTER TABLE products ADD COLUMN brand TEXT NOT NULL DEFAULT 'Free Fire';`,
     `ALTER TABLE products ADD COLUMN target_fields TEXT;`,
     `ALTER TABLE products ADD COLUMN target_schema TEXT;`,
+    `ALTER TABLE products ADD COLUMN previous_price_cop INTEGER;`,
     `ALTER TABLE orders ADD COLUMN delivered_codes TEXT;`,
     `ALTER TABLE orders ADD COLUMN target_payload TEXT;`,
     `ALTER TABLE orders ADD COLUMN proof_hash TEXT;`,
@@ -525,12 +558,37 @@ export function initDatabase() {
     `ALTER TABLE orders ADD COLUMN fx_rate REAL NOT NULL DEFAULT 1;`,
     `ALTER TABLE orders ADD COLUMN country_code TEXT NOT NULL DEFAULT 'CO';`,
     `ALTER TABLE orders ADD COLUMN external_checkout_url TEXT;`,
+    `ALTER TABLE orders ADD COLUMN coupon_code TEXT;`,
+    `ALTER TABLE orders ADD COLUMN coupon_discount_cop INTEGER NOT NULL DEFAULT 0;`,
   ]) {
     try {
       db.exec(ddl);
     } catch {
       // Columna ya existente
     }
+  }
+
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS coupons (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        description TEXT NOT NULL DEFAULT '',
+        discount_type TEXT NOT NULL CHECK (discount_type IN ('pct', 'fixed')),
+        discount_value INTEGER NOT NULL CHECK (discount_value > 0),
+        min_order_cop INTEGER NOT NULL DEFAULT 0,
+        max_uses INTEGER,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        expires_at TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL DEFAULT 'admin',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_coupons_code ON coupons(code);
+    `);
+  } catch {
+    // Tabla ya existente
   }
 
   try {
@@ -1712,9 +1770,9 @@ export function upsertGoogleProfile(params: {
   displayName?: string | null;
   favoritePlayerId?: string | null;
   favoriteNick?: string | null;
-}) {
+}): { isNew: boolean } {
   const cleanUid = String(params.firebaseUid || '').trim();
-  if (!cleanUid) return;
+  if (!cleanUid) return { isNew: false };
   const userId = `fb_${cleanUid}`;
   const now = new Date().toISOString();
   const existing = db
@@ -1730,6 +1788,7 @@ export function upsertGoogleProfile(params: {
       }
     | undefined;
 
+  const isNew = !existing;
   const email = (params.email ?? existing?.email ?? '').trim().toLowerCase();
   const displayName = (params.displayName ?? existing?.display_name ?? email.split('@')[0] ?? 'Jugador')
     .trim()
@@ -1754,6 +1813,11 @@ export function upsertGoogleProfile(params: {
        favorite_nick = CASE WHEN excluded.favorite_nick != '' THEN excluded.favorite_nick ELSE google_profiles.favorite_nick END,
        updated_at = excluded.updated_at`
   ).run(userId, cleanUid, email, displayName, favPid, favNick, now);
+
+  if (email && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) && !email.endsWith('@booyahdrop.local')) {
+    getOrCreateEmailPreferences(userId, email);
+  }
+  return { isNew };
 }
 
 export function getGoogleProfileByUserId(userId: string): {
@@ -1809,4 +1873,645 @@ export function getUserNotificationEmail(userId: string): string | null {
   }
   return null;
 }
+
+export interface EmailPreferencesRecord {
+  user_id: string;
+  email: string;
+  marketing_opt_in: number;
+  discounts_opt_in: number;
+  news_opt_in: number;
+  welcome_opt_in: number;
+  unsubscribe_token: string;
+  updated_at: string;
+}
+
+function isValidDeliverableEmailSimple(val?: string | null): val is string {
+  if (!val) return false;
+  const trimmed = val.trim().toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed) && !trimmed.endsWith('@booyahdrop.local');
+}
+
+export function getOrCreateEmailPreferences(
+  userId: string,
+  explicitEmail?: string | null
+): EmailPreferencesRecord {
+  const existing = db
+    .prepare(`SELECT * FROM email_preferences WHERE user_id = ?`)
+    .get(userId) as EmailPreferencesRecord | undefined;
+
+  const resolvedEmail = isValidDeliverableEmailSimple(explicitEmail)
+    ? explicitEmail.trim().toLowerCase()
+    : getUserNotificationEmail(userId) || existing?.email || '';
+
+  const now = new Date().toISOString();
+  if (existing) {
+    if (resolvedEmail && resolvedEmail !== existing.email) {
+      db.prepare(`UPDATE email_preferences SET email = ?, updated_at = ? WHERE user_id = ?`).run(
+        resolvedEmail,
+        now,
+        userId
+      );
+      return { ...existing, email: resolvedEmail, updated_at: now };
+    }
+    return existing;
+  }
+
+  const token = `${ulid().toLowerCase()}${Math.random().toString(36).slice(2, 10)}`;
+  db.prepare(
+    `INSERT OR IGNORE INTO email_preferences (
+       user_id, email, marketing_opt_in, discounts_opt_in, news_opt_in, welcome_opt_in, unsubscribe_token, updated_at
+     ) VALUES (?, ?, 1, 1, 1, 1, ?, ?)`
+  ).run(userId, resolvedEmail, token, now);
+
+  return (
+    (db
+      .prepare(`SELECT * FROM email_preferences WHERE user_id = ?`)
+      .get(userId) as unknown as EmailPreferencesRecord | undefined) || {
+      user_id: userId,
+      email: resolvedEmail,
+      marketing_opt_in: 1,
+      discounts_opt_in: 1,
+      news_opt_in: 1,
+      welcome_opt_in: 1,
+      unsubscribe_token: token,
+      updated_at: now,
+    }
+  );
+}
+
+export function updateEmailPreferences(
+  userId: string,
+  patch: {
+    email?: string | null;
+    marketingOptIn?: boolean;
+    discountsOptIn?: boolean;
+    newsOptIn?: boolean;
+    welcomeOptIn?: boolean;
+  }
+): EmailPreferencesRecord {
+  const current = getOrCreateEmailPreferences(userId, patch.email);
+  const nextEmail = isValidDeliverableEmailSimple(patch.email)
+    ? patch.email.trim().toLowerCase()
+    : current.email;
+  const nextWelcome = patch.welcomeOptIn !== undefined ? (patch.welcomeOptIn ? 1 : 0) : current.welcome_opt_in;
+  const nextDiscounts =
+    patch.discountsOptIn !== undefined ? (patch.discountsOptIn ? 1 : 0) : current.discounts_opt_in;
+  const nextNews = patch.newsOptIn !== undefined ? (patch.newsOptIn ? 1 : 0) : current.news_opt_in;
+  const nextMarketing =
+    patch.marketingOptIn !== undefined
+      ? patch.marketingOptIn
+        ? 1
+        : 0
+      : nextDiscounts === 1 || nextNews === 1
+      ? 1
+      : 0;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE email_preferences
+     SET email = ?, marketing_opt_in = ?, discounts_opt_in = ?, news_opt_in = ?, welcome_opt_in = ?, updated_at = ?
+     WHERE user_id = ?`
+  ).run(nextEmail, nextMarketing, nextDiscounts, nextNews, nextWelcome, now, userId);
+
+  return {
+    ...current,
+    email: nextEmail,
+    marketing_opt_in: nextMarketing,
+    discounts_opt_in: nextDiscounts,
+    news_opt_in: nextNews,
+    welcome_opt_in: nextWelcome,
+    updated_at: now,
+  };
+}
+
+export function unsubscribeEmailByToken(
+  token: string,
+  category: 'all' | 'discounts' | 'news' | 'welcome' = 'all'
+): { ok: boolean; email?: string; category: string } {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) return { ok: false, category };
+  const row = db
+    .prepare(`SELECT * FROM email_preferences WHERE unsubscribe_token = ?`)
+    .get(cleanToken) as EmailPreferencesRecord | undefined;
+  if (!row) return { ok: false, category };
+
+  const now = new Date().toISOString();
+  if (category === 'discounts') {
+    db.prepare(`UPDATE email_preferences SET discounts_opt_in = 0, updated_at = ? WHERE user_id = ?`).run(
+      now,
+      row.user_id
+    );
+  } else if (category === 'news') {
+    db.prepare(`UPDATE email_preferences SET news_opt_in = 0, updated_at = ? WHERE user_id = ?`).run(
+      now,
+      row.user_id
+    );
+  } else if (category === 'welcome') {
+    db.prepare(`UPDATE email_preferences SET welcome_opt_in = 0, updated_at = ? WHERE user_id = ?`).run(
+      now,
+      row.user_id
+    );
+  } else {
+    db.prepare(
+      `UPDATE email_preferences
+       SET marketing_opt_in = 0, discounts_opt_in = 0, news_opt_in = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(now, row.user_id);
+  }
+  return { ok: true, email: row.email, category };
+}
+
+export interface CampaignRecipient {
+  email: string;
+  userId: string;
+  displayName: string;
+  unsubscribeToken: string;
+}
+
+export function listCampaignRecipients(category: 'discount' | 'news'): CampaignRecipient[] {
+  const byEmail = new Map<string, { email: string; userId: string; displayName: string }>();
+
+  const gpRows = db
+    .prepare(`SELECT user_id, email, display_name FROM google_profiles WHERE TRIM(email) != ''`)
+    .all() as Array<{ user_id: string; email: string; display_name: string }>;
+  for (const r of gpRows) {
+    if (isValidDeliverableEmailSimple(r.email)) {
+      const key = r.email.trim().toLowerCase();
+      byEmail.set(key, {
+        email: key,
+        userId: r.user_id,
+        displayName: r.display_name || key.split('@')[0] || 'Jugador',
+      });
+    }
+  }
+
+  const acctRows = db
+    .prepare(`SELECT id, email, display_name FROM user_accounts WHERE TRIM(email) != ''`)
+    .all() as Array<{ id: string; email: string; display_name: string }>;
+  for (const r of acctRows) {
+    if (isValidDeliverableEmailSimple(r.email)) {
+      const key = r.email.trim().toLowerCase();
+      if (!byEmail.has(key)) {
+        byEmail.set(key, {
+          email: key,
+          userId: `acct_${r.id}`,
+          displayName: r.display_name || key.split('@')[0] || 'Jugador',
+        });
+      }
+    }
+  }
+
+  const orderRows = db
+    .prepare(
+      `SELECT DISTINCT user_id, LOWER(TRIM(customer_email)) as email, nick_verificado
+       FROM orders
+       WHERE customer_email IS NOT NULL AND TRIM(customer_email) != ''
+       ORDER BY created_at DESC`
+    )
+    .all() as Array<{ user_id: string; email: string; nick_verificado: string }>;
+  for (const r of orderRows) {
+    if (isValidDeliverableEmailSimple(r.email)) {
+      const key = r.email.trim().toLowerCase();
+      if (!byEmail.has(key)) {
+        byEmail.set(key, {
+          email: key,
+          userId: r.user_id || `email_${key}`,
+          displayName: r.nick_verificado && r.nick_verificado !== 'Tarjeta Digital'
+            ? r.nick_verificado
+            : key.split('@')[0] || 'Jugador',
+        });
+      }
+    }
+  }
+
+  const prefRows = db
+    .prepare(`SELECT * FROM email_preferences`)
+    .all() as unknown as EmailPreferencesRecord[];
+  const prefByEmail = new Map<string, EmailPreferencesRecord>();
+  const prefByUser = new Map<string, EmailPreferencesRecord>();
+  for (const p of prefRows) {
+    if (isValidDeliverableEmailSimple(p.email)) {
+      prefByEmail.set(p.email.trim().toLowerCase(), p);
+    }
+    prefByUser.set(p.user_id, p);
+  }
+
+  const recipients: CampaignRecipient[] = [];
+  for (const entry of byEmail.values()) {
+    const pref = prefByEmail.get(entry.email) || prefByUser.get(entry.userId);
+    if (pref) {
+      if (pref.marketing_opt_in === 0) continue;
+      if (category === 'discount' && pref.discounts_opt_in === 0) continue;
+      if (category === 'news' && pref.news_opt_in === 0) continue;
+      recipients.push({
+        email: entry.email,
+        userId: pref.user_id,
+        displayName: entry.displayName,
+        unsubscribeToken: pref.unsubscribe_token,
+      });
+    } else {
+      const created = getOrCreateEmailPreferences(entry.userId, entry.email);
+      recipients.push({
+        email: entry.email,
+        userId: created.user_id,
+        displayName: entry.displayName,
+        unsubscribeToken: created.unsubscribe_token,
+      });
+    }
+  }
+
+  return recipients;
+}
+
+export function getEmailSubscriberCounts(): {
+  totalUniqueEmails: number;
+  discountSubscribers: number;
+  newsSubscribers: number;
+} {
+  const discountList = listCampaignRecipients('discount');
+  const newsList = listCampaignRecipients('news');
+  const union = new Set<string>([
+    ...discountList.map((r) => r.email),
+    ...newsList.map((r) => r.email),
+  ]);
+  return {
+    totalUniqueEmails: union.size,
+    discountSubscribers: discountList.length,
+    newsSubscribers: newsList.length,
+  };
+}
+
+export interface EmailCampaignRow {
+  id: string;
+  category: string;
+  title: string;
+  subject: string;
+  message: string;
+  cta_label: string | null;
+  cta_url: string | null;
+  discount_code: string | null;
+  discount_pct: number | null;
+  recipients_count: number;
+  sent_count: number;
+  failed_count: number;
+  created_by: string;
+  created_at: string;
+}
+
+export function listRecentEmailCampaigns(limit = 20): EmailCampaignRow[] {
+  try {
+    return db
+      .prepare(`SELECT * FROM email_campaigns ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as unknown as EmailCampaignRow[];
+  } catch {
+    return [];
+  }
+}
+
+export interface CouponRecord {
+  id: string;
+  code: string;
+  description: string;
+  discount_type: 'pct' | 'fixed';
+  discount_value: number;
+  min_order_cop: number;
+  max_uses: number | null;
+  used_count: number;
+  expires_at: string | null;
+  active: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export function normalizeCouponCode(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]+/g, '')
+    .slice(0, 32);
+}
+
+export function getCouponByCode(rawCode: string): CouponRecord | null {
+  const code = normalizeCouponCode(rawCode);
+  if (!code) return null;
+  const row = db
+    .prepare(`SELECT * FROM coupons WHERE UPPER(code) = ?`)
+    .get(code) as unknown as CouponRecord | undefined;
+  return row || null;
+}
+
+export function validateCouponForAmount(params: {
+  code: string;
+  amountCop: number;
+}):
+  | {
+      valid: true;
+      coupon: CouponRecord;
+      discountCop: number;
+      finalAmountCop: number;
+      summary: string;
+    }
+  | {
+      valid: false;
+      error: string;
+    } {
+  const cleanCode = normalizeCouponCode(params.code);
+  if (!cleanCode) {
+    return { valid: false, error: 'Ingresa un código de cupón válido.' };
+  }
+  const coupon = getCouponByCode(cleanCode);
+  if (!coupon) {
+    return { valid: false, error: `El cupón "${cleanCode}" no existe.` };
+  }
+  if (coupon.active !== 1) {
+    return { valid: false, error: `El cupón "${coupon.code}" está desactivado.` };
+  }
+  if (coupon.expires_at) {
+    const expTime = new Date(coupon.expires_at).getTime();
+    if (Number.isFinite(expTime) && Date.now() > expTime) {
+      return { valid: false, error: `El cupón "${coupon.code}" ya venció.` };
+    }
+  }
+  if (coupon.max_uses !== null && coupon.used_count >= coupon.max_uses) {
+    return { valid: false, error: `El cupón "${coupon.code}" alcanzó su límite de usos.` };
+  }
+  const baseCop = Math.max(0, Math.round(Number(params.amountCop) || 0));
+  if (coupon.min_order_cop > 0 && baseCop < coupon.min_order_cop) {
+    return {
+      valid: false,
+      error: `Este cupón requiere una compra mínima de $${coupon.min_order_cop.toLocaleString('es-CO')} COP.`,
+    };
+  }
+
+  let rawDiscount = 0;
+  if (coupon.discount_type === 'pct') {
+    const safePct = Math.min(50, Math.max(1, coupon.discount_value));
+    rawDiscount = Math.round((baseCop * safePct) / 100 / 100) * 100;
+  } else {
+    rawDiscount = Math.max(100, Math.round(coupon.discount_value / 100) * 100);
+  }
+
+  // Asegurar que el total nunca sea menor a 1.000 COP ni se descuente más del 50% del total base
+  const maxAllowedDiscount = Math.max(0, Math.min(baseCop - 1000, Math.round((baseCop * 0.5) / 100) * 100));
+  const discountCop = Math.max(0, Math.min(rawDiscount, maxAllowedDiscount));
+  const finalAmountCop = Math.max(1000, baseCop - discountCop);
+  const summary =
+    coupon.discount_type === 'pct'
+      ? `${coupon.discount_value}% de descuento`
+      : `$${coupon.discount_value.toLocaleString('es-CO')} COP de descuento`;
+
+  return { valid: true, coupon, discountCop, finalAmountCop, summary };
+}
+
+export function consumeCouponAtomic(couponId: string): boolean {
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      `UPDATE coupons
+       SET used_count = used_count + 1, updated_at = ?
+       WHERE id = ? AND active = 1 AND (max_uses IS NULL OR used_count < max_uses)`
+    )
+    .run(now, couponId);
+  return (result.changes ?? 0) > 0;
+}
+
+export function listAllCoupons(): CouponRecord[] {
+  try {
+    return db
+      .prepare(`SELECT * FROM coupons ORDER BY created_at DESC`)
+      .all() as unknown as CouponRecord[];
+  } catch {
+    return [];
+  }
+}
+
+export function createCouponRecord(input: {
+  code: string;
+  description?: string;
+  discountType: 'pct' | 'fixed';
+  discountValue: number;
+  minOrderCop?: number;
+  maxUses?: number | null;
+  expiresAt?: string | null;
+  createdBy: string;
+}): { ok: true; coupon: CouponRecord } | { ok: false; error: string } {
+  const code = normalizeCouponCode(input.code);
+  if (code.length < 3) {
+    return { ok: false, error: 'El código debe tener al menos 3 caracteres (letras o números).' };
+  }
+  const existing = getCouponByCode(code);
+  if (existing) {
+    return { ok: false, error: `Ya existe un cupón con el código "${code}".` };
+  }
+  const discountType = input.discountType === 'fixed' ? 'fixed' : 'pct';
+  const rawVal = Math.round(Number(input.discountValue) || 0);
+  if (discountType === 'pct' && (rawVal < 1 || rawVal > 50)) {
+    return { ok: false, error: 'El porcentaje debe estar entre 1% y 50%.' };
+  }
+  if (discountType === 'fixed' && (rawVal < 500 || rawVal > 200000)) {
+    return { ok: false, error: 'El descuento fijo debe estar entre $500 y $200.000 COP.' };
+  }
+  const minOrderCop = Math.max(0, Math.round(Number(input.minOrderCop) || 0));
+  const maxUses =
+    input.maxUses !== undefined && input.maxUses !== null && Number.isFinite(Number(input.maxUses)) && Number(input.maxUses) > 0
+      ? Math.round(Number(input.maxUses))
+      : null;
+  let expiresAt: string | null = null;
+  if (input.expiresAt && input.expiresAt.trim()) {
+    const parsed = new Date(input.expiresAt.trim());
+    if (!Number.isFinite(parsed.getTime())) {
+      return { ok: false, error: 'La fecha de vencimiento no es válida.' };
+    }
+    expiresAt = parsed.toISOString();
+  }
+
+  const id = ulid();
+  const now = new Date().toISOString();
+  const description = String(input.description || '').trim().slice(0, 140);
+  db.prepare(
+    `INSERT INTO coupons (
+      id, code, description, discount_type, discount_value, min_order_cop,
+      max_uses, used_count, expires_at, active, created_by, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?)`
+  ).run(
+    id,
+    code,
+    description,
+    discountType,
+    rawVal,
+    minOrderCop,
+    maxUses,
+    expiresAt,
+    input.createdBy || 'admin',
+    now,
+    now
+  );
+  const created = db
+    .prepare(`SELECT * FROM coupons WHERE id = ?`)
+    .get(id) as unknown as CouponRecord;
+  return { ok: true, coupon: created };
+}
+
+export function setCouponActive(id: string, active: boolean): boolean {
+  const res = db
+    .prepare(`UPDATE coupons SET active = ?, updated_at = ? WHERE id = ?`)
+    .run(active ? 1 : 0, new Date().toISOString(), id);
+  return (res.changes ?? 0) > 0;
+}
+
+export function deleteCouponRecord(id: string): boolean {
+  const res = db.prepare(`DELETE FROM coupons WHERE id = ?`).run(id);
+  return (res.changes ?? 0) > 0;
+}
+
+export interface AdminAnalyticsSummary {
+  days: number;
+  totals: {
+    revenueCop: number;
+    completedOrders: number;
+    pendingOrders: number;
+    avgTicketCop: number;
+    couponDiscountCop: number;
+    couponOrders: number;
+  };
+  daily: Array<{
+    date: string;
+    label: string;
+    revenueCop: number;
+    orders: number;
+  }>;
+  byMethod: Array<{
+    method: string;
+    label: string;
+    revenueCop: number;
+    orders: number;
+  }>;
+  topProducts: Array<{
+    productName: string;
+    orders: number;
+    revenueCop: number;
+  }>;
+}
+
+export function getAdminAnalytics(days = 14): AdminAnalyticsSummary {
+  const safeDays = Math.min(30, Math.max(7, Math.round(days)));
+  const startDate = new Date();
+  startDate.setUTCHours(0, 0, 0, 0);
+  startDate.setUTCDate(startDate.getUTCDate() - (safeDays - 1));
+  const sinceIso = startDate.toISOString();
+
+  const dailyBuckets = new Map<string, { date: string; label: string; revenueCop: number; orders: number }>();
+  for (let i = 0; i < safeDays; i += 1) {
+    const d = new Date(startDate.getTime());
+    d.setUTCDate(startDate.getUTCDate() + i);
+    const key = d.toISOString().slice(0, 10);
+    const label = `${d.getUTCDate()}/${d.getUTCMonth() + 1}`;
+    dailyBuckets.set(key, { date: key, label, revenueCop: 0, orders: 0 });
+  }
+
+  const allTotals = db
+    .prepare(
+      `SELECT
+        COALESCE(SUM(CASE WHEN estado IN ('completed', 'delivering', 'paid') THEN monto_cop ELSE 0 END), 0) AS revenue_cop,
+        COALESCE(SUM(CASE WHEN estado IN ('completed', 'delivering', 'paid') THEN 1 ELSE 0 END), 0) AS completed_orders,
+        COALESCE(SUM(CASE WHEN estado IN ('pending_payment', 'pending_verification') THEN 1 ELSE 0 END), 0) AS pending_orders,
+        COALESCE(SUM(CASE WHEN coupon_code IS NOT NULL AND coupon_code != '' AND estado != 'cancelled' AND estado != 'rejected' THEN coupon_discount_cop ELSE 0 END), 0) AS coupon_discount_cop,
+        COALESCE(SUM(CASE WHEN coupon_code IS NOT NULL AND coupon_code != '' AND estado != 'cancelled' AND estado != 'rejected' THEN 1 ELSE 0 END), 0) AS coupon_orders
+       FROM orders
+       WHERE origen = 'compra'`
+    )
+    .get() as unknown as {
+      revenue_cop: number;
+      completed_orders: number;
+      pending_orders: number;
+      coupon_discount_cop: number;
+      coupon_orders: number;
+    };
+
+  const dailyRows = db
+    .prepare(
+      `SELECT SUBSTR(created_at, 1, 10) AS day_key,
+              COUNT(*) AS orders,
+              COALESCE(SUM(monto_cop), 0) AS revenue_cop
+       FROM orders
+       WHERE origen = 'compra'
+         AND estado IN ('completed', 'delivering', 'paid')
+         AND created_at >= ?
+       GROUP BY day_key`
+    )
+    .all(sinceIso) as unknown as Array<{ day_key: string; orders: number; revenue_cop: number }>;
+
+  for (const row of dailyRows) {
+    const bucket = dailyBuckets.get(row.day_key);
+    if (bucket) {
+      bucket.orders = Number(row.orders) || 0;
+      bucket.revenueCop = Number(row.revenue_cop) || 0;
+    }
+  }
+
+  const methodRows = db
+    .prepare(
+      `SELECT metodo_pago,
+              COUNT(*) AS orders,
+              COALESCE(SUM(monto_cop), 0) AS revenue_cop
+       FROM orders
+       WHERE origen = 'compra'
+         AND estado IN ('completed', 'delivering', 'paid')
+       GROUP BY metodo_pago
+       ORDER BY revenue_cop DESC`
+    )
+    .all() as unknown as Array<{ metodo_pago: string; orders: number; revenue_cop: number }>;
+
+  const methodLabel = (m: string): string => {
+    if (m === 'breb_manual') return 'Bre-B Colombia';
+    if (m === 'binance_pay') return 'Binance / USDT';
+    if (m === 'card_checkout') return 'Tarjeta';
+    return m;
+  };
+
+  const topRows = db
+    .prepare(
+      `SELECT p.nombre AS product_name,
+              COUNT(*) AS orders,
+              COALESCE(SUM(o.monto_cop), 0) AS revenue_cop
+       FROM orders o
+       JOIN products p ON p.id = o.product_id
+       WHERE o.origen = 'compra'
+         AND o.estado IN ('completed', 'delivering', 'paid')
+       GROUP BY o.product_id
+       ORDER BY revenue_cop DESC, orders DESC
+       LIMIT 5`
+    )
+    .all() as unknown as Array<{ product_name: string; orders: number; revenue_cop: number }>;
+
+  const revenueCop = Number(allTotals?.revenue_cop) || 0;
+  const completedOrders = Number(allTotals?.completed_orders) || 0;
+
+  return {
+    days: safeDays,
+    totals: {
+      revenueCop,
+      completedOrders,
+      pendingOrders: Number(allTotals?.pending_orders) || 0,
+      avgTicketCop: completedOrders > 0 ? Math.round(revenueCop / completedOrders) : 0,
+      couponDiscountCop: Number(allTotals?.coupon_discount_cop) || 0,
+      couponOrders: Number(allTotals?.coupon_orders) || 0,
+    },
+    daily: Array.from(dailyBuckets.values()),
+    byMethod: methodRows.map((m) => ({
+      method: m.metodo_pago,
+      label: methodLabel(m.metodo_pago),
+      revenueCop: Number(m.revenue_cop) || 0,
+      orders: Number(m.orders) || 0,
+    })),
+    topProducts: topRows.map((t) => ({
+      productName: t.product_name,
+      orders: Number(t.orders) || 0,
+      revenueCop: Number(t.revenue_cop) || 0,
+    })),
+  };
+}
+
+
 

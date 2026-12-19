@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
-import { Coins, Crown, Gamepad2, HelpCircle, History, ShoppingBag, SlidersHorizontal, Volume2, VolumeX, Sun, Moon } from 'lucide-react';
+import { motion } from 'motion/react';
+import { Coins, Crown, Gamepad2, History, ShoppingBag, ShoppingCart, SlidersHorizontal, Volume2, VolumeX, Sun, Moon } from 'lucide-react';
+import { useCart } from '../contexts/CartContext';
 import { playTone } from '../utils/sound';
 import { SoundCustomizer } from './SoundCustomizer';
 import { SupportChatWidget } from './SupportChatWidget';
@@ -74,6 +76,7 @@ export function LayoutChrome({
   children,
 }: LayoutChromeProps) {
   const [soundModalOpen, setSoundModalOpen] = useState(false);
+  const { totalItems: cartCount, openCart } = useCart();
 
   const navLinks: Array<{ route: AppRoute; label: string; featured?: boolean }> = [
     { route: 'home', label: 'Catálogo' },
@@ -147,8 +150,31 @@ export function LayoutChrome({
             })}
           </nav>
 
-          {/* Zona 3: 1 acción primaria */}
-          <div className="flex items-center shrink-0">
+          {/* Zona 3: Carrito + acción primaria */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                playTone('click');
+                openCart();
+              }}
+              aria-label={`Abrir carrito (${cartCount} artículos)`}
+              className="relative min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.12] bg-slate-50/80 dark:bg-white/[0.04] text-slate-700 dark:text-slate-200 hover:border-orange-500/60 hover:text-orange-500 transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500"
+            >
+              <ShoppingCart className="h-4 w-4" />
+              {cartCount > 0 && (
+                <motion.span
+                  key={cartCount}
+                  initial={{ scale: 0.6 }}
+                  animate={{ scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 520, damping: 22 }}
+                  className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-orange-500 text-white text-[10px] font-mono-num font-bold flex items-center justify-center shadow-sm"
+                >
+                  {cartCount}
+                </motion.span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => handleNav('admin')}
@@ -262,35 +288,73 @@ export function LayoutChrome({
         </div>
       </footer>
 
-      {/* Barra de navegación inferior móvil (< 15% altura viewport, objetivos táctiles >= 44px) */}
+      {/* Barra de navegación inferior móvil fija con indicador animado y carrito */}
       <nav
         aria-label="Navegación móvil"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-white/[0.08] bg-white/95 dark:bg-[#0D1017]/95 backdrop-blur-md"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-white/[0.08] bg-white/95 dark:bg-[#0D1017]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
       >
         <div className="grid grid-cols-6 h-16 items-center">
           {[
-            { route: 'home' as AppRoute, label: 'Catálogo', Icon: ShoppingBag },
-            { route: 'dynamics' as AppRoute, label: 'Dinámicas', Icon: Gamepad2 },
-            { route: 'vip' as AppRoute, label: 'VIP', Icon: Crown },
-            { route: 'redeem' as AppRoute, label: 'Canje', Icon: Coins },
-            { route: 'orders' as AppRoute, label: 'Historial', Icon: History, featured: true },
-            { route: 'support' as AppRoute, label: 'Soporte', Icon: HelpCircle },
-          ].map(({ route, label, Icon, featured }) => {
-            const active = currentRoute === route || (route === 'orders' && currentRoute === 'result');
+            { id: 'home', route: 'home' as AppRoute, label: 'Catálogo', Icon: ShoppingBag },
+            { id: 'dynamics', route: 'dynamics' as AppRoute, label: 'Dinámicas', Icon: Gamepad2 },
+            { id: 'vip', route: 'vip' as AppRoute, label: 'VIP', Icon: Crown },
+            { id: 'redeem', route: 'redeem' as AppRoute, label: 'Canje', Icon: Coins },
+            { id: 'orders', route: 'orders' as AppRoute, label: 'Historial', Icon: History },
+            { id: 'cart', route: null, label: 'Carrito', Icon: ShoppingCart },
+          ].map(({ id, route, label, Icon }) => {
+            const active =
+              route !== null &&
+              (currentRoute === route ||
+                (route === 'home' && ['package', 'checkout', 'transfer'].includes(currentRoute)) ||
+                (route === 'orders' && currentRoute === 'result'));
+            const isCart = id === 'cart';
+
             return (
               <button
-                key={route}
+                key={id}
                 type="button"
-                onClick={() => handleNav(route)}
-                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                onClick={() => {
+                  if (isCart) {
+                    playTone('click');
+                    openCart();
+                  } else if (route) {
+                    handleNav(route);
+                  }
+                }}
+                aria-label={isCart ? `Abrir carrito (${cartCount} artículos)` : label}
+                className={`relative min-h-[44px] h-full flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
                   active
                     ? 'text-orange-500 font-bold'
-                    : featured
-                    ? 'text-orange-600 dark:text-orange-300 font-semibold'
+                    : isCart && cartCount > 0
+                    ? 'text-orange-500 font-semibold'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                <Icon className="h-5 w-5" />
+                {active && (
+                  <motion.span
+                    layoutId="mobile-nav-active-pill"
+                    transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+                    className="absolute top-0 left-2 right-2 h-0.5 rounded-full bg-orange-500"
+                  />
+                )}
+                <motion.span
+                  animate={{ scale: active ? 1.08 : 1 }}
+                  transition={{ type: 'spring', stiffness: 450, damping: 24 }}
+                  className="relative"
+                >
+                  <Icon className="h-5 w-5" />
+                  {isCart && cartCount > 0 && (
+                    <motion.span
+                      key={cartCount}
+                      initial={{ scale: 0.6 }}
+                      animate={{ scale: 1 }}
+                      transition={{ type: 'spring', stiffness: 520, damping: 20 }}
+                      className="absolute -top-1.5 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-orange-500 text-white text-[9px] font-mono-num font-bold flex items-center justify-center"
+                    >
+                      {cartCount}
+                    </motion.span>
+                  )}
+                </motion.span>
                 <span className="truncate max-w-full px-1">{label}</span>
               </button>
             );

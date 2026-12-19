@@ -100,6 +100,47 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function emitWelcomeToastEvent(detail: {
+  displayName: string;
+  email: string;
+  walletBalance: number;
+  isNewAccount: boolean;
+  hasRealEmail: boolean;
+}) {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('booyahdrop:welcome-login', { detail }));
+}
+
+function shouldWelcomeInSession(uid: string): boolean {
+  if (typeof window === 'undefined' || !uid) return false;
+  try {
+    const key = `booyahdrop_welcomed_${uid}`;
+    if (window.sessionStorage.getItem(key) === '1') return false;
+    window.sessionStorage.setItem(key, '1');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearWelcomeSessionFlag(uid?: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (uid) {
+      window.sessionStorage.removeItem(`booyahdrop_welcomed_${uid}`);
+    } else {
+      for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
+        const k = window.sessionStorage.key(i);
+        if (k && k.startsWith('booyahdrop_welcomed_')) {
+          window.sessionStorage.removeItem(k);
+        }
+      }
+    }
+  } catch {
+    // Ignorar si sessionStorage no está disponible
+  }
+}
+
 function normalizeAccount(
   acct: ApiAccountPayload,
   provider: 'google' | 'email' = 'email'
@@ -337,6 +378,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    const latestBalance =
+      typeof meRes.data?.walletBalance === 'number' ? meRes.data.walletBalance : walletBalance;
+
     setProfile({
       uid: fbUser.uid,
       playerId: favPid,
@@ -350,7 +394,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
     setAuthProvider('google');
     setAuthVersion((v) => v + 1);
-  }, [applySummaryFromMe]);
+
+    if (shouldWelcomeInSession(fbUser.uid)) {
+      emitWelcomeToastEvent({
+        displayName: safeName,
+        email: safeEmail,
+        walletBalance: latestBalance,
+        isNewAccount: false,
+        hasRealEmail,
+      });
+      void apiFetch('/api/auth/session-welcome', {
+        method: 'POST',
+        body: JSON.stringify({ isNewAccount: false }),
+      });
+    }
+  }, [applySummaryFromMe, walletBalance]);
 
   useEffect(() => {
     let active = true;
@@ -467,6 +525,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       await refreshAccountSummary();
       setAuthVersion((v) => v + 1);
+      shouldWelcomeInSession(res.data.account.uid);
+      emitWelcomeToastEvent({
+        displayName: res.data.account.displayName,
+        email: res.data.account.email || '',
+        walletBalance: 0,
+        isNewAccount: true,
+        hasRealEmail: Boolean(res.data.account.hasRealEmail),
+      });
       return true;
     },
     [refreshAccountSummary]
@@ -519,6 +585,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       await refreshAccountSummary();
       setAuthVersion((v) => v + 1);
+      shouldWelcomeInSession(res.data.account.uid);
+      emitWelcomeToastEvent({
+        displayName: res.data.account.displayName,
+        email: res.data.account.email || '',
+        walletBalance: 0,
+        isNewAccount: false,
+        hasRealEmail: Boolean(res.data.account.hasRealEmail),
+      });
       return true;
     },
     [refreshAccountSummary]
@@ -564,6 +638,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         console.warn('Error cerrando sesión Firebase:', err);
       }
     }
+    clearWelcomeSessionFlag();
     setUser(null);
     setProfile(null);
     setAuthProvider(null);

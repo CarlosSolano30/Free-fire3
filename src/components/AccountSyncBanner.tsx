@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Bell,
   CheckCircle2,
   Coins,
   LogOut,
@@ -10,6 +11,8 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { useToast } from '../contexts/ToastContext';
+import { apiFetch } from '../utils/api';
 import { playTone } from '../utils/sound';
 
 interface AccountSyncBannerProps {
@@ -59,12 +62,69 @@ export function AccountSyncBanner({ compact = false }: AccountSyncBannerProps) {
     signOutAll,
   } = useAuth();
 
+  const { showToast } = useToast();
   const [showLegacyModal, setShowLegacyModal] = useState(false);
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [linkEmailInput, setLinkEmailInput] = useState('');
   const [linkingEmail, setLinkingEmail] = useState(false);
   const [linkFeedback, setLinkFeedback] = useState<string | null>(null);
+
+  const [showPrefsModal, setShowPrefsModal] = useState(false);
+  const [loadingPrefs, setLoadingPrefs] = useState(false);
+  const [savingPrefs, setSavingPrefs] = useState(false);
+  const [prefsDraft, setPrefsDraft] = useState({
+    welcomeOptIn: true,
+    discountsOptIn: true,
+    newsOptIn: true,
+  });
+
+  const openEmailPrefs = async () => {
+    playTone('click');
+    setShowPrefsModal(true);
+    setLoadingPrefs(true);
+    const res = await apiFetch<{
+      ok?: boolean;
+      welcomeOptIn?: boolean;
+      discountsOptIn?: boolean;
+      newsOptIn?: boolean;
+    }>('/api/auth/email-preferences');
+    setLoadingPrefs(false);
+    if (res.ok) {
+      setPrefsDraft({
+        welcomeOptIn: res.data.welcomeOptIn !== false,
+        discountsOptIn: res.data.discountsOptIn !== false,
+        newsOptIn: res.data.newsOptIn !== false,
+      });
+    }
+  };
+
+  const handleSavePrefs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPrefs(true);
+    const res = await apiFetch<{ ok?: boolean; error?: string }>('/api/auth/email-preferences', {
+      method: 'POST',
+      body: JSON.stringify(prefsDraft),
+    });
+    setSavingPrefs(false);
+    if (!res.ok) {
+      playTone('error');
+      showToast({
+        title: 'No se pudieron guardar tus alertas',
+        description: res.data.error || 'Intenta nuevamente.',
+        variant: 'error',
+      });
+      return;
+    }
+    playTone('success');
+    showToast({
+      title: 'Alertas de correo actualizadas',
+      description: 'Guardamos tus preferencias de bienvenida, descuentos y novedades.',
+      variant: 'success',
+      dedupeKey: 'email-prefs-saved',
+    });
+    setShowPrefsModal(false);
+  };
 
   const handleGoogleSignIn = async () => {
     playTone('click');
@@ -217,7 +277,17 @@ export function AccountSyncBanner({ compact = false }: AccountSyncBannerProps) {
                 </div>
               )}
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {profile.hasRealEmail && (
+                  <button
+                    type="button"
+                    onClick={() => void openEmailPrefs()}
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-white/[0.12] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Bell className="h-3.5 w-3.5 text-orange-500 shrink-0" />
+                    <span>Alertas</span>
+                  </button>
+                )}
                 {profile.provider === 'google' && (
                   <button
                     type="button"
@@ -486,6 +556,107 @@ export function AccountSyncBanner({ compact = false }: AccountSyncBannerProps) {
                 {signingIn ? 'Verificando...' : 'Entrar a cuenta anterior'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+      {showPrefsModal && profile && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-[420px] rounded-2xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#11151E] p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-bold text-slate-950 dark:text-white">
+                  Alertas por correo
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 truncate">
+                  {profile.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPrefsModal(false)}
+                aria-label="Cerrar preferencias"
+                className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.12] text-slate-500 hover:text-slate-900 dark:hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {loadingPrefs ? (
+              <div className="py-6 text-center text-xs text-slate-500">
+                Cargando tus preferencias...
+              </div>
+            ) : (
+              <form onSubmit={handleSavePrefs} className="space-y-3">
+                <label className="flex items-start gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] p-3 cursor-pointer hover:bg-slate-50 dark:hover:bg-white/[0.03]">
+                  <input
+                    type="checkbox"
+                    checked={prefsDraft.welcomeOptIn}
+                    onChange={(e) =>
+                      setPrefsDraft((prev) => ({ ...prev, welcomeOptIn: e.target.checked }))
+                    }
+                    className="mt-0.5 h-4 w-4 accent-orange-500"
+                  />
+                  <div>
+                    <p className="text-xs font-semibold text-slate-950 dark:text-white">
+                      Bienvenida e inicio de sesión
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Recibe un correo de bienvenida y aviso cuando entres a tu cuenta.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] p-3 cursor-pointer hover:bg-slate-50 dark:hover:bg-white/[0.03]">
+                  <input
+                    type="checkbox"
+                    checked={prefsDraft.discountsOptIn}
+                    onChange={(e) =>
+                      setPrefsDraft((prev) => ({ ...prev, discountsOptIn: e.target.checked }))
+                    }
+                    className="mt-0.5 h-4 w-4 accent-orange-500"
+                  />
+                  <div>
+                    <p className="text-xs font-semibold text-slate-950 dark:text-white">
+                      Descuentos y cupones
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Recibe promociones especiales y cupones ganados en la ruleta.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] p-3 cursor-pointer hover:bg-slate-50 dark:hover:bg-white/[0.03]">
+                  <input
+                    type="checkbox"
+                    checked={prefsDraft.newsOptIn}
+                    onChange={(e) =>
+                      setPrefsDraft((prev) => ({ ...prev, newsOptIn: e.target.checked }))
+                    }
+                    className="mt-0.5 h-4 w-4 accent-orange-500"
+                  />
+                  <div>
+                    <p className="text-xs font-semibold text-slate-950 dark:text-white">
+                      Novedades y lanzamientos
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Entérate de nuevos juegos, tarjetas de regalo, sorteos y mejoras VIP.
+                    </p>
+                  </div>
+                </label>
+
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Las confirmaciones de entrega de tus compras siempre llegan activas a tu correo.
+                </p>
+
+                <button
+                  type="submit"
+                  disabled={savingPrefs}
+                  className="w-full min-h-[42px] rounded-xl bg-orange-500 px-4 py-2 text-xs font-bold text-white hover:bg-orange-600 disabled:opacity-60 transition-colors"
+                >
+                  {savingPrefs ? 'Guardando...' : 'Guardar preferencias'}
+                </button>
+              </form>
+            )}
           </div>
         </div>
       )}

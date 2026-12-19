@@ -16,6 +16,8 @@ import {
   RotateCcw,
   Send,
   ShieldCheck,
+  Sparkles,
+  Tag,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -32,6 +34,7 @@ import { apiFetch, formatCop, formatOrderAmount } from '../utils/api';
 import { formatRelativeTimeEs } from '../utils/celebration';
 import { useCurrency } from '../contexts/CurrencyContext';
 import { playRechargeSuccessSound, playTone } from '../utils/sound';
+import { AdminAnalyticsCoupons } from './AdminAnalyticsCoupons';
 
 interface AdminDashboardData {
   centralOneConfigured?: boolean;
@@ -130,6 +133,23 @@ interface AdminDashboardData {
   unreadNotifications?: number;
   notificationConfig?: NotificationConfig;
   emailConfig?: EmailConfigStatus;
+  emailSubscribers?: {
+    totalUniqueEmails: number;
+    discountSubscribers: number;
+    newsSubscribers: number;
+  };
+  emailCampaigns?: Array<{
+    id: string;
+    category: string;
+    title: string;
+    subject: string;
+    discount_code: string | null;
+    discount_pct: number | null;
+    recipients_count: number;
+    sent_count: number;
+    failed_count: number;
+    created_at: string;
+  }>;
   binanceConfig?: BinancePublicStatus;
   cardConfig?: CardGatewayPublicStatus;
   recentEmails?: Array<{
@@ -166,7 +186,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    'orders' | 'integrations' | 'notifications' | 'skus' | 'logs'
+    'orders' | 'analytics_coupons' | 'integrations' | 'notifications' | 'skus' | 'logs'
   >('orders');
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
@@ -199,6 +219,17 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
   const [smtpSecureDraft, setSmtpSecureDraft] = useState(false);
   const [testEmailToDraft, setTestEmailToDraft] = useState('');
   const [savingEmailConfig, setSavingEmailConfig] = useState(false);
+
+  // Campañas de correo: Descuentos y Novedades
+  const [campCategory, setCampCategory] = useState<'discount' | 'news'>('discount');
+  const [campTitle, setCampTitle] = useState('');
+  const [campSubject, setCampSubject] = useState('');
+  const [campMessage, setCampMessage] = useState('');
+  const [campCode, setCampCode] = useState('');
+  const [campPct, setCampPct] = useState('');
+  const [campCtaLabel, setCampCtaLabel] = useState('');
+  const [campTestEmail, setCampTestEmail] = useState('');
+  const [sendingCampaign, setSendingCampaign] = useState(false);
 
   // Config Pagos LATAM (Bre-B, Binance Pay / USDT, Tarjetas)
   const [brebKeyDraft, setBrebKeyDraft] = useState('@CSO881');
@@ -575,6 +606,54 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
       setActionMsg('Configuración de correo transaccional guardada.');
       playTone('success');
     }
+    void loadDashboard();
+  };
+
+  const handleSendEmailCampaign = async (isTest: boolean) => {
+    if (!adminToken) return;
+    setSendingCampaign(true);
+    setActionMsg(null);
+    const res = await apiFetch<{
+      ok?: boolean;
+      isTest?: boolean;
+      recipientsCount?: number;
+      sentCount?: number;
+      failedCount?: number;
+      error?: string;
+    }>('/api/admin/email-campaigns/send', {
+      method: 'POST',
+      adminToken,
+      body: JSON.stringify({
+        category: campCategory,
+        title: campTitle.trim(),
+        subject: campSubject.trim() || campTitle.trim(),
+        message: campMessage.trim(),
+        discountCode: campCategory === 'discount' ? campCode.trim() : undefined,
+        discountPct: campCategory === 'discount' && campPct.trim() ? Number(campPct) : undefined,
+        ctaLabel: campCtaLabel.trim() || undefined,
+        testEmailTo: isTest ? campTestEmail.trim() : undefined,
+      }),
+    });
+    setSendingCampaign(false);
+    if (!res.ok) {
+      setActionMsg(res.data.error || 'No se pudo enviar la campaña por correo.');
+      playTone('error');
+      return;
+    }
+    if (isTest) {
+      setActionMsg(`Prueba enviada a ${campTestEmail.trim()}.`);
+    } else {
+      setActionMsg(
+        `Campaña enviada: ${res.data.sentCount || 0} de ${res.data.recipientsCount || 0} correos entregados.`
+      );
+      setCampTitle('');
+      setCampSubject('');
+      setCampMessage('');
+      setCampCode('');
+      setCampPct('');
+      setCampCtaLabel('');
+    }
+    playTone('success');
     void loadDashboard();
   };
 
@@ -991,6 +1070,7 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-white/[0.08] pb-3">
         {[
           { id: 'orders' as const, label: `Recargas y Órdenes (${dashboard.orders.length})` },
+          { id: 'analytics_coupons' as const, label: 'Cupones y Analítica' },
           { id: 'integrations' as const, label: 'Pagos, Correos y Monedas' },
           {
             id: 'notifications' as const,
@@ -1514,6 +1594,235 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
                   </div>
                 </div>
               )}
+            </section>
+
+            {/* Campañas de Correo: Descuentos y Novedades */}
+            <section className="lg:col-span-12 rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#11151E] p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-500">
+                    {campCategory === 'discount' ? (
+                      <Tag className="h-4 w-4" />
+                    ) : (
+                      <Sparkles className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-950 dark:text-white">
+                      Enviar Descuentos y Novedades por Correo
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Notifica promociones, cupones y nuevos lanzamientos a los correos suscritos (con enlace de baja automático).
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <span className="rounded-lg border border-slate-200 dark:border-white/[0.08] px-3 py-1.5">
+                    Descuentos:{' '}
+                    <strong className="font-mono-num text-orange-500">
+                      {dashboard.emailSubscribers?.discountSubscribers ?? 0}
+                    </strong>
+                  </span>
+                  <span className="rounded-lg border border-slate-200 dark:border-white/[0.08] px-3 py-1.5">
+                    Novedades:{' '}
+                    <strong className="font-mono-num text-cyan-500">
+                      {dashboard.emailSubscribers?.newsSubscribers ?? 0}
+                    </strong>
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                <div className="lg:col-span-7 space-y-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCampCategory('discount')}
+                      className={`min-h-[38px] rounded-xl px-4 py-1.5 font-semibold border transition-colors ${
+                        campCategory === 'discount'
+                          ? 'bg-orange-500 text-white border-orange-500'
+                          : 'border-slate-300 dark:border-white/[0.12] text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      Descuento / Promo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCampCategory('news')}
+                      className={`min-h-[38px] rounded-xl px-4 py-1.5 font-semibold border transition-colors ${
+                        campCategory === 'news'
+                          ? 'bg-cyan-600 text-white border-cyan-600'
+                          : 'border-slate-300 dark:border-white/[0.12] text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      Novedad / Lanzamiento
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="camp-title" className="block font-semibold mb-1">
+                        Título del correo
+                      </label>
+                      <input
+                        id="camp-title"
+                        type="text"
+                        value={campTitle}
+                        onChange={(e) => setCampTitle(e.target.value)}
+                        placeholder={
+                          campCategory === 'discount'
+                            ? 'Ej: ¡15% OFF en Diamantes hoy!'
+                            : 'Ej: ¡Ya llegaron las recargas de Roblox!'
+                        }
+                        className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="camp-subject" className="block font-semibold mb-1">
+                        Asunto en la bandeja
+                      </label>
+                      <input
+                        id="camp-subject"
+                        type="text"
+                        value={campSubject}
+                        onChange={(e) => setCampSubject(e.target.value)}
+                        placeholder="Si lo dejas vacío usa el título"
+                        className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {campCategory === 'discount' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label htmlFor="camp-pct" className="block font-semibold mb-1">
+                          % Descuento (opc.)
+                        </label>
+                        <input
+                          id="camp-pct"
+                          type="number"
+                          min={1}
+                          max={90}
+                          value={campPct}
+                          onChange={(e) => setCampPct(e.target.value)}
+                          placeholder="15"
+                          className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs focus:border-orange-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="camp-code" className="block font-semibold mb-1">
+                          Código promo (opc.)
+                        </label>
+                        <input
+                          id="camp-code"
+                          type="text"
+                          value={campCode}
+                          onChange={(e) => setCampCode(e.target.value)}
+                          placeholder="BOOYAH15"
+                          className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 font-mono-num text-xs uppercase focus:border-orange-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="camp-cta" className="block font-semibold mb-1">
+                          Texto del botón (opc.)
+                        </label>
+                        <input
+                          id="camp-cta"
+                          type="text"
+                          value={campCtaLabel}
+                          onChange={(e) => setCampCtaLabel(e.target.value)}
+                          placeholder="Aprovechar descuento"
+                          className="min-h-[40px] w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <label htmlFor="camp-message" className="block font-semibold mb-1">
+                      Mensaje para los jugadores
+                    </label>
+                    <textarea
+                      id="camp-message"
+                      rows={3}
+                      value={campMessage}
+                      onChange={(e) => setCampMessage(e.target.value)}
+                      placeholder="Escribe el detalle del descuento, fecha límite o todas las novedades del catálogo..."
+                      className="w-full rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 py-2.5 text-xs focus:border-orange-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                    <input
+                      type="email"
+                      value={campTestEmail}
+                      onChange={(e) => setCampTestEmail(e.target.value)}
+                      placeholder="Correo para vista previa (opcional)"
+                      className="min-h-[40px] flex-1 rounded-xl border border-slate-300 dark:border-white/[0.14] bg-slate-50 dark:bg-[#090B10] px-3 text-xs focus:border-orange-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={
+                        sendingCampaign ||
+                        !campTestEmail.trim() ||
+                        !campTitle.trim() ||
+                        !campMessage.trim()
+                      }
+                      onClick={() => void handleSendEmailCampaign(true)}
+                      className="min-h-[40px] rounded-xl border border-slate-300 dark:border-white/[0.14] px-3.5 py-2 font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05] disabled:opacity-50"
+                    >
+                      Enviar prueba
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sendingCampaign || !campTitle.trim() || !campMessage.trim()}
+                      onClick={() => void handleSendEmailCampaign(false)}
+                      className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-4 py-2 font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {sendingCampaign ? 'Enviando...' : 'Enviar a suscritos'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-white/[0.08] p-3.5 space-y-2.5 text-xs">
+                  <p className="font-semibold text-slate-900 dark:text-white">
+                    Campañas recientes enviadas
+                  </p>
+                  {!dashboard.emailCampaigns || dashboard.emailCampaigns.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 py-4 text-center">
+                      Aún no has enviado campañas de descuentos o novedades.
+                    </p>
+                  ) : (
+                    <div className="space-y-2 max-h-56 overflow-y-auto">
+                      {dashboard.emailCampaigns.map((c) => (
+                        <div
+                          key={c.id}
+                          className="rounded-lg border border-slate-200 dark:border-white/[0.06] px-3 py-2 space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="font-semibold truncate">{c.title}</p>
+                            <span
+                              className={`text-[10px] font-bold uppercase shrink-0 ${
+                                c.category === 'discount' ? 'text-orange-500' : 'text-cyan-500'
+                              }`}
+                            >
+                              {c.category === 'discount' ? 'Descuento' : 'Novedad'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 truncate">{c.subject}</p>
+                          <p className="text-[10px] font-mono-num text-slate-400">
+                            Enviados: {c.sent_count}/{c.recipients_count}
+                            {c.failed_count > 0 ? ` · Fallidos: ${c.failed_count}` : ''}
+                            {c.discount_code ? ` · ${c.discount_code}` : ''}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
             </section>
 
             {/* Binance Pay / USDT + Pasarelas de Tarjeta */}
@@ -2158,6 +2467,14 @@ export function AdminPanel({ adminToken, onSetAdminToken, onCatalogUpdated }: Ad
             </table>
           </div>
         </div>
+      )}
+
+      {/* Tab Cupones y Analítica */}
+      {activeTab === 'analytics_coupons' && adminToken && (
+        <AdminAnalyticsCoupons
+          adminToken={adminToken}
+          onActionMsg={(msg) => setActionMsg(msg)}
+        />
       )}
 
       {/* Tab Logs de Proveedor y Auditoría */}

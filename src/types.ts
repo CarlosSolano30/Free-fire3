@@ -63,6 +63,7 @@ export interface CatalogProduct {
   diamantes: number;
   region: 'Colombia' | 'LATAM' | string;
   precio_venta_cop: number;
+  previous_price_cop?: number | null;
   precio_local?: number;
   precio_usdt?: number;
   currency?: string;
@@ -241,6 +242,8 @@ export interface OrderDetail {
   email_status?: string | null;
   external_checkout_url?: string | null;
   metodo_pago: string;
+  coupon_code?: string | null;
+  coupon_discount_cop?: number | null;
   origen: 'compra' | 'canje' | string;
   estado:
     | 'pending_payment'
@@ -467,3 +470,62 @@ export interface DynamicsOverview {
     fichas: number;
   }>;
 }
+
+export interface CouponValidationResult {
+  valid: boolean;
+  code?: string;
+  description?: string;
+  discountType?: 'pct' | 'fixed';
+  discountValue?: number;
+  discountCop?: number;
+  finalAmountCop?: number;
+  minOrderCop?: number;
+  summary?: string;
+  error?: string;
+}
+
+export interface AdminCouponRecord {
+  id: string;
+  code: string;
+  description: string;
+  discount_type: 'pct' | 'fixed';
+  discount_value: number;
+  min_order_cop: number;
+  max_uses: number | null;
+  used_count: number;
+  expires_at: string | null;
+  active: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminAnalyticsSummary {
+  days: number;
+  totals: {
+    revenueCop: number;
+    completedOrders: number;
+    pendingOrders: number;
+    avgTicketCop: number;
+    couponDiscountCop: number;
+    couponOrders: number;
+  };
+  daily: Array<{
+    date: string;
+    label: string;
+    revenueCop: number;
+    orders: number;
+  }>;
+  byMethod: Array<{
+    method: string;
+    label: string;
+    revenueCop: number;
+    orders: number;
+  }>;
+  topProducts: Array<{
+    productName: string;
+    orders: number;
+    revenueCop: number;
+  }>;
+}
+

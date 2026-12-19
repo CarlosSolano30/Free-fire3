@@ -15,7 +15,10 @@ import { type AppRoute, LayoutChrome } from './components/LayoutChrome';
 import { useSoundPreferences } from './components/SoundCustomizer';
 import { useAuth } from './contexts/AuthContext';
 import { useCurrency } from './contexts/CurrencyContext';
-import { ToastProvider } from './contexts/ToastContext';
+import { CartProvider } from './contexts/CartContext';
+import { FavoritesProvider } from './contexts/FavoritesContext';
+import { ToastProvider, useToast } from './contexts/ToastContext';
+import { CartDrawer } from './components/CartDrawer';
 import { CatalogHome, type CatalogFilterState } from './components/CatalogHome';
 import { CheckoutView, PackageDetailView, PaymentTransferView } from './components/PackageAndCheckout';
 import { DynamicsHub } from './components/DynamicsHub';
@@ -25,6 +28,58 @@ import { VipLoyaltyView } from './components/VipLoyaltyView';
 import { AdminPanel } from './components/AdminPanel';
 
 const PAGE_SIZE = 60;
+
+function WelcomeLoginWatcher({ isMuted }: { isMuted: boolean }) {
+  const { showToast } = useToast();
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleWelcome = (evt: Event) => {
+      const custom = evt as CustomEvent<{
+        displayName?: string;
+        email?: string;
+        walletBalance?: number;
+        isNewAccount?: boolean;
+        hasRealEmail?: boolean;
+      }>;
+      const d = custom.detail || {};
+      const name = (d.displayName || 'Jugador').trim();
+      const title = d.isNewAccount
+        ? `¡Bienvenido a BooyahDrop, ${name}!`
+        : `¡Bienvenido de vuelta, ${name}!`;
+
+      const parts: string[] = [];
+      if (d.hasRealEmail && d.email) {
+        parts.push(`Alertas activas en ${d.email}`);
+      } else {
+        parts.push('Sesión iniciada correctamente');
+      }
+      if (typeof d.walletBalance === 'number' && d.walletBalance > 0) {
+        parts.push(`${d.walletBalance.toLocaleString('es-CO')} Fichas disponibles`);
+      }
+      parts.push('recibirás avisos de pedidos, descuentos y novedades.');
+
+      showToast({
+        title,
+        description: parts.join(' · '),
+        variant: 'success',
+        durationMs: 5500,
+        dedupeKey: 'welcome-login',
+      });
+
+      if (!isMuted) {
+        playTone('success');
+      }
+    };
+
+    window.addEventListener('booyahdrop:welcome-login', handleWelcome);
+    return () => {
+      window.removeEventListener('booyahdrop:welcome-login', handleWelcome);
+    };
+  }, [showToast, isMuted]);
+
+  return null;
+}
 
 export default function App() {
   const [route, setRoute] = useState<AppRoute>('home');
@@ -248,6 +303,20 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="user">
       <ToastProvider>
+        <FavoritesProvider>
+        <CartProvider>
+        <WelcomeLoginWatcher isMuted={isMuted} />
+        <CartDrawer
+          onOrderCreated={(payload) => {
+            setActivePayment(payload);
+            navigate('transfer');
+          }}
+          onSelectProduct={(prod) => {
+            setSelectedProduct(prod);
+            setVerifiedPlayer(null);
+            navigate('package');
+          }}
+        />
         <LayoutChrome
           currentRoute={route}
           onNavigate={navigate}
@@ -382,6 +451,8 @@ export default function App() {
           />
         )}
         </LayoutChrome>
+        </CartProvider>
+        </FavoritesProvider>
       </ToastProvider>
     </MotionConfig>
   );
